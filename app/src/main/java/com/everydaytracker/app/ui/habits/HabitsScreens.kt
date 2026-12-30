@@ -1,5 +1,6 @@
 package com.everydaytracker.app.ui.habits
 
+import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -98,6 +99,7 @@ import com.everydaytracker.app.ui.common.ensureNotificationPermission
 import com.everydaytracker.app.ui.common.parseHexColor
 import com.everydaytracker.app.ui.common.toHexString
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
@@ -135,26 +137,281 @@ fun HabitsSubNav(selected: String, nav: NavController) {
 }
 
 @Composable
-fun HabitsOverviewScreen(nav: NavController) {
+private fun HabitOverviewStats(nav: NavController) {
     val store = AppStore.get()
     val habits by store.habits.collectAsStateWithLifecycle(initialValue = emptyList())
     val completions by store.completions.collectAsStateWithLifecycle(initialValue = emptyList())
-    val goals by store.goals.collectAsStateWithLifecycle(initialValue = emptyList())
-    val links by store.goalLinks.collectAsStateWithLifecycle(initialValue = emptyList())
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-
     val today = todayLocal()
-    var selectedDate by remember { mutableStateOf(today) }
-    var viewedMonth by remember { mutableStateOf(YearMonth.from(today)) }
-    var filter by remember { mutableStateOf("all") }
-    var pendingDelete by remember { mutableStateOf<HabitEntity?>(null) }
-
     val nonDeleted = habits.filter { !it.isDeleted }
     val activeToday = nonDeleted.filter { isActiveOn(it, today) }
     val completedTodayCount = activeToday.count { c -> completions.any { it.habitId == c.id && it.date == today.toDateStr() } }
     val rate = completionRatePercent(nonDeleted, completions, today)
     val perfect = remember(habits, completions) { perfectDaysCount(habits, completions, today) }
+
+    SectionHeader("Overview", "Your day, at a glance")
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        StatCard("Active Habits", "${activeToday.size}", "due today", Modifier.weight(1f))
+        StatCard("Completed Today", "$completedTodayCount${if (activeToday.isNotEmpty()) "/" + activeToday.size else ""}", if (activeToday.isEmpty()) "nothing due yet" else "habits checked off", Modifier.weight(1f))
+    }
+    Spacer(Modifier.height(10.dp))
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        StatCard("Completion Rate", "$rate%", "of today's habits", Modifier.weight(1f))
+        StatCard("Perfect Days", "$perfect", "all habits completed", Modifier.weight(1f))
+    }
+}
+
+@Composable
+private fun HabitMonthCalendar(
+    nav: NavController,
+    selectedDate: LocalDate,
+    viewedMonth: YearMonth,
+    today: LocalDate,
+    onDateSelected: (LocalDate) -> Unit,
+    onMonthChange: (YearMonth) -> Unit
+) {
+    val store = AppStore.get()
+    val habits by store.habits.collectAsStateWithLifecycle(initialValue = emptyList())
+    val completions by store.completions.collectAsStateWithLifecycle(initialValue = emptyList())
+    val nonDeleted = habits.filter { !it.isDeleted }
+    val completionKeys = remember(completions) { completions.map { "${it.habitId}|${it.date}" }.toSet() }
+
+    Card(modifier = Modifier.fillMaxWidth().padding(top = 16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                IconButton(onClick = { onMonthChange(viewedMonth.minusMonths(1)) }) { Icon(Icons.Filled.ChevronLeft, "Previous month") }
+                Text(fmtLocal(viewedMonth.atDay(1), "MMMM yyyy"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), textAlign = TextAlign.Center)
+                IconButton(onClick = { onMonthChange(viewedMonth.plusMonths(1)) }) { Icon(Icons.Filled.ChevronRight, "Next month") }
+                TextButton(onClick = { onDateSelected(today) }) { Text("Today") }
+            }
+            Row(modifier = Modifier.fillMaxWidth()) {
+                listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun").forEach {
+                    Text(it, modifier = Modifier.weight(1f), textAlign = TextAlign.Center, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            val first = viewedMonth.atDay(1)
+            val offset = (first.dayOfWeek.value + 6) % 7
+            val startCell = first.minusDays(offset.toLong())
+            for (row in 0 until 6) {
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    for (col in 0 until 7) {
+                        val date = startCell.plusDays((row * 7 + col).toLong())
+                        val inMonth = YearMonth.from(date) == viewedMonth
+                        val isFuture = date.isAfter(today)
+                        val isSelected = date == selectedDate
+                        val isToday = date == today
+                        val stats = dayStats(nonDeleted, completions, date)
+                        Box(
+                            modifier = Modifier.weight(1f).aspectRatio(1f).padding(2.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent)
+                                .then(if (isToday && !isSelected) Modifier.border(1.5.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(8.dp)) else Modifier)
+                                .alpha(if (isFuture) 0.35f else if (!inMonth) 0.45f else 1f)
+                                .clickable(enabled = !isFuture) { onDateSelected(date) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    "${date.dayOfMonth}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (isToday || isSelected) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+                                )
+                                if (stats.hasData) {
+                                    val fill = (stats.percent.coerceIn(0, 100) / 100f).coerceAtLeast(0.08f)
+                                    Box(modifier = Modifier.fillMaxWidth(0.7f).padding(horizontal = 4.dp).height(3.dp).clip(RoundedCornerShape(50)).background(MaterialTheme.colorScheme.surfaceContainerHighest)) {
+                                        Box(modifier = Modifier.fillMaxWidth(fill).height(3.dp).background(if (isSelected) MaterialTheme.colorScheme.onPrimary else Color(0xFF10B981)))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            val monday = selectedDate.minusDays(((selectedDate.dayOfWeek.value + 6) % 7).toLong())
+            Spacer(Modifier.height(8.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                for (i in 0..6) {
+                    val date = monday.plusDays(i.toLong())
+                    val stats = dayStats(nonDeleted, completions, date)
+                    val isFuture = date.isAfter(today)
+                    val dotColor = when {
+                        !stats.hasData -> Color.Transparent
+                        stats.percent >= 100 -> Color(0xFF10B981)
+                        stats.percent > 0 -> Color(0xFFF59E0B)
+                        else -> Color.Gray
+                    }
+                    Column(
+                        modifier = Modifier.weight(1f).clip(RoundedCornerShape(8.dp))
+                            .background(if (date == selectedDate) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                            .alpha(if (isFuture) 0.4f else 1f)
+                            .clickable(enabled = !isFuture) { onDateSelected(date) }
+                            .padding(vertical = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(fmtLocal(date, "EEEEE").take(1), style = MaterialTheme.typography.labelSmall, color = if (date == selectedDate) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text("${date.dayOfMonth}", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = if (date == selectedDate) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface)
+                        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(dotColor).border(0.5.dp, MaterialTheme.colorScheme.outline, CircleShape))
+                    }
+                }
+            }
+            val selStats = dayStats(nonDeleted, completions, selectedDate)
+            Text(
+                if (selStats.hasData) "${selStats.completed}/${selStats.active} completed on ${fmtLocal(selectedDate, "MMM d")}" else "No habits scheduled on ${fmtLocal(selectedDate, "MMM d")}",
+                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 6.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun HabitDayList(
+    nav: NavController,
+    selectedDate: LocalDate,
+    scope: CoroutineScope,
+    context: Context,
+    onEditHabit: (String) -> Unit,
+    onNewHabit: () -> Unit,
+    onDeleteHabit: (HabitEntity) -> Unit,
+    onPauseToggle: (HabitEntity, Boolean) -> Unit,
+    onResetToToday: () -> Unit
+) {
+    val store = AppStore.get()
+    val habits by store.habits.collectAsStateWithLifecycle(initialValue = emptyList())
+    val completions by store.completions.collectAsStateWithLifecycle(initialValue = emptyList())
+    val goals by store.goals.collectAsStateWithLifecycle(initialValue = emptyList())
+    val links by store.goalLinks.collectAsStateWithLifecycle(initialValue = emptyList())
+    val today = todayLocal()
+    val nonDeleted = habits.filter { !it.isDeleted }
+    val selStats = dayStats(nonDeleted, completions, selectedDate)
+    val completedSet = remember(completions) { completions.map { "${it.habitId}|${it.date}" }.toSet() }
+
+    SectionHeader("Habits", fmtLocal(selectedDate, "EEEE, MMM d")) {
+        Button(onClick = onNewHabit) { Text("New habit") }
+    }
+    Text(
+        if (selStats.hasData) "${selStats.completed}/${selStats.active} • ${selStats.percent}% complete" else "nothing scheduled",
+        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+    if (selectedDate != today) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp).clip(RoundedCornerShape(10.dp))
+                .background(Color(0xFFFFFBEB)).border(1.dp, Color(0xFFFDE68A), RoundedCornerShape(10.dp)).padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Viewing ${fmtLocal(selectedDate, "MMM d, yyyy")}. Toggles update that day only.", modifier = Modifier.weight(1f), color = Color(0xFF92400E), style = MaterialTheme.typography.bodyMedium)
+            TextButton(onClick = onResetToToday) { Text("Back to today") }
+        }
+    }
+
+    val dueList = nonDeleted.filter { isActiveOn(it, selectedDate) }
+    val doneList = dueList.filter { isCompletedOn(completedSet, it.id, selectedDate) }
+    val missedList = dueList.filter { !isCompletedOn(completedSet, it.id, selectedDate) }
+    Row(modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        ChipRowOption("All (${nonDeleted.size})", true) { /* no-op */ }
+        ChipRowOption("Due (${dueList.size})", true) { /* no-op */ }
+        ChipRowOption("Done (${doneList.size})", true) { /* no-op */ }
+        ChipRowOption("Missed (${missedList.size})", true) { /* no-op */ }
+    }
+
+    val sorted = nonDeleted.sortedWith(
+        compareBy<HabitEntity> { h ->
+            val due = isActiveOn(h, selectedDate)
+            val done = isCompletedOn(completedSet, h.id, selectedDate)
+            when { due && !done -> 0; due && done -> 1; else -> 2 }
+        }.thenBy { it.name.lowercase() }
+    )
+
+    if (nonDeleted.isEmpty()) {
+        EmptyState("No habits yet.\nCreate your first habit and check it off each day it is due.", "Create a habit") { onNewHabit() }
+    } else {
+        sorted.forEach { habit ->
+            val due = isActiveOn(habit, selectedDate)
+            val done = isCompletedOn(completedSet, habit.id, selectedDate)
+            val streak = remember(habit.id, completions, selectedDate) { currentStreak(habit, completions, selectedDate) }
+            val linkedNames = links.filter { it.habitId == habit.id }.mapNotNull { l -> goals.firstOrNull { it.id == l.goalId } }
+                .filter { goalStatus(it, today) != com.everydaytracker.app.habits.GoalStatus.COMPLETED }
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+            ) {
+                Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.Top) {
+                    val toggleEnabled = due || done
+                    Box(
+                        modifier = Modifier.size(38.dp).clip(CircleShape)
+                            .background(if (done) parseHexColor(habit.color) else Color.Transparent)
+                            .border(2.dp, parseHexColor(habit.color), CircleShape)
+                            .alpha(if (toggleEnabled) 1f else 0.4f)
+                            .clickable(enabled = toggleEnabled) {
+                                scope.launch(Dispatchers.IO) { store.toggleCompletion(habit.id, selectedDate) }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (done) Icon(Icons.Filled.Check, "Completed", tint = Color.White, modifier = Modifier.size(22.dp))
+                        else Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(parseHexColor(habit.color)))
+                    }
+                    Spacer(Modifier.height(0.dp))
+                    Column(modifier = Modifier.weight(1f).padding(horizontal = 10.dp)) {
+                        Text(
+                            habit.name,
+                            style = MaterialTheme.typography.titleMedium.copy(textDecoration = if (done) TextDecoration.LineThrough else null),
+                            color = if (done) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 3.dp)) {
+                            if (isPausedOn(habit, selectedDate)) BadgePill("Paused", Color(0xFFFEF3C7), Color(0xFF92400E))
+                            if (isExpiredOn(habit, selectedDate)) BadgePill("Ended", Color(0xFFFFE4E6), Color(0xFF9F1239))
+                            if (!due) {
+                                val startsLater = selectedDate.isBefore(habit.createdLocalDate())
+                                BadgePill(if (startsLater) "Starts later" else "Not due", MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        val meta = buildString {
+                            append(scheduleText(habit))
+                            if (habit.isTemporary && habit.endDate != null && !isExpiredOn(habit, selectedDate)) append(" • Ends ${fmtLocal(parseLocalDateOrNull(habit.endDate) ?: selectedDate, "MMM d")}")
+                            if (habit.isPaused && habit.pausedUntil != null) append(" • Until ${fmtLocal(parseLocalDateOrNull(habit.pausedUntil) ?: selectedDate, "MMM d")}")
+                            if (streak > 0) append(" • ${streak}d streak")
+                        }
+                        Text(meta, style = MaterialTheme.typography.bodySmall, color = if (streak > 0) Color(0xFFF97316) else MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = if (streak > 0) FontWeight.SemiBold else FontWeight.Normal)
+                        if (!habit.description.isNullOrBlank()) {
+                            Text(habit.description!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (linkedNames.isNotEmpty()) {
+                            Row(modifier = Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                linkedNames.take(2).forEach { g ->
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        ColorDot(g.color, 8)
+                                        Spacer(Modifier.height(0.dp))
+                                        Text(" ${g.name}", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                if (linkedNames.size > 2) Text("+${linkedNames.size - 2}", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                        val pausedNow = isPausedOn(habit, today)
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            IconButton(onClick = { onEditHabit(habit.id) }, modifier = Modifier.size(38.dp)) { Icon(Icons.Filled.Edit, "Edit", Modifier.size(20.dp)) }
+                            IconButton(onClick = { onPauseToggle(habit, pausedNow) }, modifier = Modifier.size(38.dp)) { Icon(if (pausedNow) Icons.Filled.PlayArrow else Icons.Filled.Pause, if (pausedNow) "Resume" else "Pause 7 days", Modifier.size(20.dp)) }
+                            IconButton(onClick = { onDeleteHabit(habit) }, modifier = Modifier.size(38.dp)) { Icon(Icons.Filled.Delete, "Delete", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp)) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Spacer(Modifier.height(24.dp))
+    Text("Stored locally on this device. Export a backup regularly.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 16.dp))
+}
+
+@Composable
+fun HabitsOverviewScreen(nav: NavController) {
+    val store = AppStore.get()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var selectedDate by remember { mutableStateOf(todayLocal()) }
+    var viewedMonth by remember { mutableStateOf(YearMonth.from(todayLocal())) }
+    var pendingDelete by remember { mutableStateOf<HabitEntity?>(null) }
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)
@@ -170,265 +427,67 @@ fun HabitsOverviewScreen(nav: NavController) {
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Icon(Icons.Filled.Whatshot, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color(0xFFF97316))
-                Text(fmtLocal(today, "EEEE, MMMM d"), style = MaterialTheme.typography.labelLarge)
+                Text(fmtLocal(todayLocal(), "EEEE, MMMM d"), style = MaterialTheme.typography.labelLarge)
             }
         }
 
-        SectionHeader("Overview", "Your day, at a glance")
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            StatCard("Active Habits", "${activeToday.size}", "due today", Modifier.weight(1f))
-            StatCard("Completed Today", "$completedTodayCount${if (activeToday.isNotEmpty()) "/" + activeToday.size else ""}", if (activeToday.isEmpty()) "nothing due yet" else "habits checked off", Modifier.weight(1f))
-        }
-        Spacer(Modifier.height(10.dp))
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            StatCard("Completion Rate", "$rate%", "of today's habits", Modifier.weight(1f))
-            StatCard("Perfect Days", "$perfect", "all habits completed", Modifier.weight(1f))
-        }
+        HabitOverviewStats(nav)
 
-        // --- Calendar
-        Card(modifier = Modifier.fillMaxWidth().padding(top = 16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    IconButton(onClick = { viewedMonth = viewedMonth.minusMonths(1) }) { Icon(Icons.Filled.ChevronLeft, "Previous month") }
-                    Text(fmtLocal(viewedMonth.atDay(1), "MMMM yyyy"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), textAlign = TextAlign.Center)
-                    IconButton(onClick = { viewedMonth = viewedMonth.plusMonths(1) }) { Icon(Icons.Filled.ChevronRight, "Next month") }
-                    TextButton(onClick = { selectedDate = today; viewedMonth = YearMonth.from(today) }) { Text("Today") }
-                }
-                Row(modifier = Modifier.fillMaxWidth()) {
-                    listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun").forEach {
-                        Text(it, modifier = Modifier.weight(1f), textAlign = TextAlign.Center, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                val first = viewedMonth.atDay(1)
-                val offset = (first.dayOfWeek.value + 6) % 7 // Monday-first
-                val startCell = first.minusDays(offset.toLong())
-                val completionKeys = remember(completions) { completions.map { "${it.habitId}|${it.date}" }.toSet() }
-                for (row in 0 until 6) {
-                    Row(modifier = Modifier.fillMaxWidth()) {
-                        for (col in 0 until 7) {
-                            val date = startCell.plusDays((row * 7 + col).toLong())
-                            val inMonth = YearMonth.from(date) == viewedMonth
-                            val isFuture = date.isAfter(today)
-                            val isSelected = date == selectedDate
-                            val isToday = date == today
-                            val stats = dayStats(nonDeleted, completions, date)
-                            Box(
-                                modifier = Modifier.weight(1f).aspectRatio(1f).padding(2.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent)
-                                    .then(if (isToday && !isSelected) Modifier.border(1.5.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(8.dp)) else Modifier)
-                                    .alpha(if (isFuture) 0.35f else if (!inMonth) 0.45f else 1f)
-                                    .clickable(enabled = !isFuture) { selectedDate = date; viewedMonth = YearMonth.from(date) },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text(
-                                        "${date.dayOfMonth}",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = if (isToday || isSelected) FontWeight.Bold else FontWeight.Normal,
-                                        color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
-                                    )
-                                    if (stats.hasData) {
-                                        val fill = (stats.percent.coerceIn(0, 100) / 100f).coerceAtLeast(0.08f)
-                                        Box(modifier = Modifier.fillMaxWidth(0.7f).padding(horizontal = 4.dp).height(3.dp).clip(RoundedCornerShape(50)).background(MaterialTheme.colorScheme.surfaceContainerHighest)) {
-                                            Box(modifier = Modifier.fillMaxWidth(fill).height(3.dp).background(if (isSelected) MaterialTheme.colorScheme.onPrimary else Color(0xFF10B981)))
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                // This week strip
-                val monday = selectedDate.minusDays(((selectedDate.dayOfWeek.value + 6) % 7).toLong())
-                Spacer(Modifier.height(8.dp))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    for (i in 0..6) {
-                        val date = monday.plusDays(i.toLong())
-                        val stats = dayStats(nonDeleted, completions, date)
-                        val isFuture = date.isAfter(today)
-                        val dotColor = when {
-                            !stats.hasData -> Color.Transparent
-                            stats.percent >= 100 -> Color(0xFF10B981)
-                            stats.percent > 0 -> Color(0xFFF59E0B)
-                            else -> Color.Gray
-                        }
-                        Column(
-                            modifier = Modifier.weight(1f).clip(RoundedCornerShape(8.dp))
-                                .background(if (date == selectedDate) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-                                .alpha(if (isFuture) 0.4f else 1f)
-                                .clickable(enabled = !isFuture) { selectedDate = date; viewedMonth = YearMonth.from(date) }
-                                .padding(vertical = 6.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text(fmtLocal(date, "EEEEE").take(1), style = MaterialTheme.typography.labelSmall, color = if (date == selectedDate) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text("${date.dayOfMonth}", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = if (date == selectedDate) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface)
-                            Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(dotColor).border(0.5.dp, MaterialTheme.colorScheme.outline, CircleShape))
-                        }
-                    }
-                }
-                val selStats = dayStats(nonDeleted, completions, selectedDate)
-                Text(
-                    if (selStats.hasData) "${selStats.completed}/${selStats.active} completed on ${fmtLocal(selectedDate, "MMM d")}" else "No habits scheduled on ${fmtLocal(selectedDate, "MMM d")}",
-                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 6.dp)
-                )
+        HabitMonthCalendar(
+            nav = nav,
+            selectedDate = selectedDate,
+            viewedMonth = viewedMonth,
+            today = todayLocal(),
+            onDateSelected = { date ->
+                selectedDate = date
+                viewedMonth = YearMonth.from(date)
+            },
+            onMonthChange = { ym ->
+                viewedMonth = ym
             }
-        }
-
-        // --- Habit list for selected date
-        SectionHeader("Habits", fmtLocal(selectedDate, "EEEE, MMM d")) {
-            Button(onClick = { nav.navigate("habitEdit") }) { Text("New habit") }
-        }
-        val selStats = dayStats(nonDeleted, completions, selectedDate)
-        Text(
-            if (selStats.hasData) "${selStats.completed}/${selStats.active} • ${selStats.percent}% complete" else "nothing scheduled",
-            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        if (selectedDate != today) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 8.dp).clip(RoundedCornerShape(10.dp))
-                    .background(Color(0xFFFFFBEB)).border(1.dp, Color(0xFFFDE68A), RoundedCornerShape(10.dp)).padding(10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Viewing ${fmtLocal(selectedDate, "MMM d, yyyy")}. Toggles update that day only.", modifier = Modifier.weight(1f), color = Color(0xFF92400E), style = MaterialTheme.typography.bodyMedium)
-                TextButton(onClick = { selectedDate = today; viewedMonth = YearMonth.from(today) }) { Text("Back to today") }
-            }
-        }
-
-        val dueList = nonDeleted.filter { isActiveOn(it, selectedDate) }
-        val completedSet = remember(completions) { completions.map { "${it.habitId}|${it.date}" }.toSet() }
-        val doneList = dueList.filter { isCompletedOn(completedSet, it.id, selectedDate) }
-        val missedList = dueList.filter { !isCompletedOn(completedSet, it.id, selectedDate) }
-        Row(modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ChipRowOption("All (${nonDeleted.size})", filter == "all") { filter = "all" }
-            ChipRowOption("Due (${dueList.size})", filter == "due") { filter = "due" }
-            ChipRowOption("Done (${doneList.size})", filter == "done") { filter = "done" }
-            ChipRowOption("Missed (${missedList.size})", filter == "missed") { filter = "missed" }
-        }
-
-        val filtered = when (filter) {
-            "due" -> dueList
-            "done" -> doneList
-            "missed" -> missedList
-            else -> nonDeleted
-        }
-        val sorted = filtered.sortedWith(
-            compareBy<HabitEntity> { h ->
-                val due = isActiveOn(h, selectedDate)
-                val done = isCompletedOn(completedSet, h.id, selectedDate)
-                when { due && !done -> 0; due && done -> 1; else -> 2 }
-            }.thenBy { it.name.lowercase() }
         )
 
-        if (nonDeleted.isEmpty()) {
-            EmptyState("No habits yet.\nCreate your first habit and check it off each day it is due.", "Create a habit") { nav.navigate("habitEdit") }
-        } else if (sorted.isEmpty()) {
-            EmptyState("No habits match this filter.")
-        } else {
-            sorted.forEach { habit ->
-                val due = isActiveOn(habit, selectedDate)
-                val done = isCompletedOn(completedSet, habit.id, selectedDate)
-                val streak = remember(habit.id, completions, selectedDate) { currentStreak(habit, completions, selectedDate) }
-                val linkedNames = links.filter { it.habitId == habit.id }.mapNotNull { l -> goals.firstOrNull { it.id == l.goalId } }
-                    .filter { goalStatus(it, today) != com.everydaytracker.app.habits.GoalStatus.COMPLETED }
-                Card(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 5.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
-                ) {
-                    Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.Top) {
-                        val toggleEnabled = due || done
-                        Box(
-                            modifier = Modifier.size(38.dp).clip(CircleShape)
-                                .background(if (done) parseHexColor(habit.color) else Color.Transparent)
-                                .border(2.dp, parseHexColor(habit.color), CircleShape)
-                                .alpha(if (toggleEnabled) 1f else 0.4f)
-                                .clickable(enabled = toggleEnabled) {
-                                    scope.launch(Dispatchers.IO) { store.toggleCompletion(habit.id, selectedDate) }
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (done) Icon(Icons.Filled.Check, "Completed", tint = Color.White, modifier = Modifier.size(22.dp))
-                            else Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(parseHexColor(habit.color)))
-                        }
-                        Spacer(Modifier.height(0.dp))
-                        Column(modifier = Modifier.weight(1f).padding(horizontal = 10.dp)) {
-                            Text(
-                                habit.name,
-                                style = MaterialTheme.typography.titleMedium.copy(textDecoration = if (done) TextDecoration.LineThrough else null),
-                                color = if (done) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(vertical = 3.dp)) {
-                                if (isPausedOn(habit, selectedDate)) BadgePill("Paused", Color(0xFFFEF3C7), Color(0xFF92400E))
-                                if (isExpiredOn(habit, selectedDate)) BadgePill("Ended", Color(0xFFFFE4E6), Color(0xFF9F1239))
-                                if (!due) {
-                                    val startsLater = selectedDate.isBefore(habit.createdLocalDate())
-                                    BadgePill(if (startsLater) "Starts later" else "Not due", MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                            }
-                            val meta = buildString {
-                                append(scheduleText(habit))
-                                if (habit.isTemporary && habit.endDate != null && !isExpiredOn(habit, selectedDate)) append(" • Ends ${fmtLocal(parseLocalDateOrNull(habit.endDate) ?: selectedDate, "MMM d")}")
-                                if (habit.isPaused && habit.pausedUntil != null) append(" • Until ${fmtLocal(parseLocalDateOrNull(habit.pausedUntil) ?: selectedDate, "MMM d")}")
-                                if (streak > 0) append(" • ${streak}d streak")
-                            }
-                            Text(meta, style = MaterialTheme.typography.bodySmall, color = if (streak > 0) Color(0xFFF97316) else MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = if (streak > 0) FontWeight.SemiBold else FontWeight.Normal)
-                            if (!habit.description.isNullOrBlank()) {
-                                Text(habit.description!!, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                            if (linkedNames.isNotEmpty()) {
-                                Row(modifier = Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    linkedNames.take(2).forEach { g ->
-                                        Row(verticalAlignment = Alignment.CenterVertically) {
-                                            ColorDot(g.color, 8)
-                                            Spacer(Modifier.height(0.dp))
-                                            Text(" ${g.name}", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                        }
-                                    }
-                                    if (linkedNames.size > 2) Text("+${linkedNames.size - 2}", style = MaterialTheme.typography.labelSmall)
-                                }
-                            }
-                            val pausedNow = isPausedOn(habit, today)
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                IconButton(onClick = { nav.navigate("habitEdit?habitId=${habit.id}") }, modifier = Modifier.size(38.dp)) { Icon(Icons.Filled.Edit, "Edit", Modifier.size(20.dp)) }
-                                IconButton(onClick = {
-                                    scope.launch(Dispatchers.IO) {
-                                        if (pausedNow) {
-                                            store.upsertHabit(habit.copy(isPaused = false, pausedUntil = null))
-                                            withContext(Dispatchers.Main) { Toast.makeText(context, "\"${habit.name}\" resumed", Toast.LENGTH_SHORT).show() }
-                                        } else {
-                                            val until = today.plusDays(7)
-                                            store.upsertHabit(habit.copy(isPaused = true, pausedUntil = until.toDateStr()))
-                                            withContext(Dispatchers.Main) { Toast.makeText(context, "\"${habit.name}\" paused for 7 days", Toast.LENGTH_SHORT).show() }
-                                        }
-                                    }
-                                }, modifier = Modifier.size(38.dp)) { Icon(if (pausedNow) Icons.Filled.PlayArrow else Icons.Filled.Pause, if (pausedNow) "Resume" else "Pause 7 days", Modifier.size(20.dp)) }
-                                IconButton(onClick = { pendingDelete = habit }, modifier = Modifier.size(38.dp)) { Icon(Icons.Filled.Delete, "Delete", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp)) }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Spacer(Modifier.height(24.dp))
-        Text("Stored locally on this device. Export a backup regularly.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 16.dp))
-    }
-
-    pendingDelete?.let { habit ->
-        ConfirmDialog(
-            title = "Move to deleted habits?",
-            text = "\"${habit.name}\" will be moved to deleted habits. Its history stays available, and you can restore it from Settings.",
-            confirmText = "Move to deleted",
-            onDismiss = { pendingDelete = null },
-            onConfirm = {
+        HabitDayList(
+            nav = nav,
+            selectedDate = selectedDate,
+            scope = scope,
+            context = context,
+            onEditHabit = { nav.navigate("habitEdit?habitId=$it") },
+            onNewHabit = { nav.navigate("habitEdit") },
+            onDeleteHabit = { pendingDelete = it },
+            onPauseToggle = { habit, pausedNow ->
                 scope.launch(Dispatchers.IO) {
-                    store.softDeleteHabit(habit)
-                    withContext(Dispatchers.Main) { Toast.makeText(context, "\"${habit.name}\" moved to deleted habits", Toast.LENGTH_SHORT).show() }
+                    if (pausedNow) {
+                        store.upsertHabit(habit.copy(isPaused = false, pausedUntil = null))
+                        withContext(Dispatchers.Main) { Toast.makeText(context, "\"${habit.name}\" resumed", Toast.LENGTH_SHORT).show() }
+                    } else {
+                        val until = todayLocal().plusDays(7)
+                        store.upsertHabit(habit.copy(isPaused = true, pausedUntil = until.toDateStr()))
+                        withContext(Dispatchers.Main) { Toast.makeText(context, "\"${habit.name}\" paused for 7 days", Toast.LENGTH_SHORT).show() }
+                    }
                 }
-                pendingDelete = null
+            },
+            onResetToToday = {
+                selectedDate = todayLocal()
+                viewedMonth = YearMonth.from(todayLocal())
             }
         )
+
+        pendingDelete?.let { habit ->
+            ConfirmDialog(
+                title = "Move to deleted habits?",
+                text = "\"${habit.name}\" will be moved to deleted habits. Its history stays available, and you can restore it from Settings.",
+                confirmText = "Move to deleted",
+                onDismiss = { pendingDelete = null },
+                onConfirm = {
+                    scope.launch(Dispatchers.IO) {
+                        store.softDeleteHabit(habit)
+                        withContext(Dispatchers.Main) { Toast.makeText(context, "\"${habit.name}\" moved to deleted habits", Toast.LENGTH_SHORT).show() }
+                    }
+                    pendingDelete = null
+                }
+            )
+        }
     }
 }
 

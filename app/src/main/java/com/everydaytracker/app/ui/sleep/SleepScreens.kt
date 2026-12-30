@@ -109,6 +109,31 @@ private fun afterMsFor(key: String): Long {
     return System.currentTimeMillis() + days * 24L * 3600_000L // days negative
 }
 
+/**
+ * Displays elapsed tracking time. Manages its own second-by-second state so the
+ * parent screen does not recompose every second while tracking is active.
+ */
+@Composable
+private fun TrackingTimer(startMs: Long, compactView: Boolean) {
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(startMs) {
+        if (startMs <= 0) return@LaunchedEffect
+        while (true) {
+            nowMs = System.currentTimeMillis()
+            delay(1000)
+        }
+    }
+
+    val elapsed = nowMs - startMs
+    Text(
+        "Sleeping since ${formatTimestamp(startMs, compactView)} • ${formatDuration(elapsed, compactView)} elapsed",
+        style = MaterialTheme.typography.bodyLarge,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(bottom = 10.dp)
+    )
+}
+
 @Composable
 fun SleepHomeScreen(nav: NavController) {
     val store = AppStore.get()
@@ -121,16 +146,6 @@ fun SleepHomeScreen(nav: NavController) {
     var menuOpen by remember { mutableStateOf(false) }
     var confirmDeleteAll by remember { mutableStateOf(false) }
     var justStopped by remember { mutableStateOf(false) }
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-
-    LaunchedEffect(trackingStart) {
-        if (trackingStart > 0) {
-            while (true) {
-                nowMs = System.currentTimeMillis()
-                delay(1000)
-            }
-        }
-    }
 
     val tracking = trackingStart > 0
     val after = afterMsFor(settings.sleepDashboardDuration)
@@ -162,16 +177,19 @@ fun SleepHomeScreen(nav: NavController) {
                     }
                 }
                 Text("Status", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 6.dp))
-                Text(
-                    when {
-                        tracking -> "Sleeping since ${formatTimestamp(trackingStart, settings.compactView)} • ${formatDuration(nowMs - trackingStart, settings.compactView)} elapsed"
-                        justStopped -> "Tracking stopped"
-                        else -> "Press the button below to begin tracking"
-                    },
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = if (tracking) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(bottom = 10.dp)
-                )
+                if (tracking) {
+                    TrackingTimer(trackingStart, settings.compactView)
+                } else {
+                    Text(
+                        when {
+                            justStopped -> "Tracking stopped"
+                            else -> "Press the button below to begin tracking"
+                        },
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 10.dp)
+                    )
+                }
 
                 Text("Dashboard (${dashboardLabel(settings.sleepDashboardDuration)})", style = MaterialTheme.typography.titleSmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 8.dp)) {
