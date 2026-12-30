@@ -68,17 +68,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.Normalizer
 
+private val DIACRITICS_REGEX = Regex("\\p{Mn}+")
+
 private fun accentInsensitiveContains(haystack: String, needle: String): Boolean {
     fun norm(s: String): String =
-        Normalizer.normalize(s.lowercase(), Normalizer.Form.NFD).replace(Regex("\\p{Mn}+"), "")
+        Normalizer.normalize(s.lowercase(), Normalizer.Form.NFD).replace(DIACRITICS_REGEX, "")
     return norm(haystack).contains(norm(needle))
 }
 
 @Composable
 fun TagsManagerScreen(nav: NavController) {
     val store = AppStore.get()
-    val tags by store.tags.collectAsStateWithLifecycle(initialValue = emptyList())
-    val categories by store.tagCategories.collectAsStateWithLifecycle(initialValue = emptyList())
+    val tags by store.tags.collectAsStateWithLifecycle()
+    val categories by store.tagCategories.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
@@ -89,12 +91,15 @@ fun TagsManagerScreen(nav: NavController) {
     var deletingCategory by remember { mutableStateOf<TagCategoryEntity?>(null) }
     var showArchived by remember { mutableStateOf(false) }
 
-    val activeCount = tags.count { !it.isArchived }
-    val sortedCats = categories.sortedBy { it.position }
-    val visibleTags = tags.filter { t ->
-        query.isBlank() ||
-            accentInsensitiveContains(t.title, query) ||
-            sortedCats.firstOrNull { it.id == t.categoryId }?.let { accentInsensitiveContains(it.title, query) } == true
+    val activeCount = remember(tags) { tags.count { !it.isArchived } }
+    val sortedCats = remember(categories) { categories.sortedBy { it.position } }
+    val visibleTags = remember(tags, sortedCats, query) {
+        val catById = sortedCats.associateBy { it.id }
+        tags.filter { t ->
+            query.isBlank() ||
+                accentInsensitiveContains(t.title, query) ||
+                catById[t.categoryId]?.let { accentInsensitiveContains(it.title, query) } == true
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -278,7 +283,7 @@ private fun TagManagerRow(
 @Composable
 fun PeopleManagerScreen(nav: NavController) {
     val store = AppStore.get()
-    val people by store.people.collectAsStateWithLifecycle(initialValue = emptyList())
+    val people by store.people.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
@@ -287,7 +292,7 @@ fun PeopleManagerScreen(nav: NavController) {
     var deleting by remember { mutableStateOf<PersonEntity?>(null) }
     var showArchived by remember { mutableStateOf(false) }
 
-    val active = people.filter { !it.isArchived }.sortedBy { it.position }
+    val active = remember(people) { people.filter { !it.isArchived }.sortedBy { it.position } }
     val activeCount = active.size
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {

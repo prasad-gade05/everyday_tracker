@@ -9,6 +9,10 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlin.math.sqrt
 
+private val FMT_COMPACT = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US)
+private val FMT_FULL = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss XXX", Locale.US)
+private val FMT_TIME = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
+
 fun stopLocalDate(sleep: SleepEntity): LocalDate =
     Instant.ofEpochMilli(sleep.stopMs).atZone(ZoneId.systemDefault()).toLocalDate()
 
@@ -26,14 +30,12 @@ fun formatDuration(ms: Long, compact: Boolean = true): String {
 
 /** Plees formatTimestamp: yyyy-MM-dd HH:mm (compact) or with seconds+offset. */
 fun formatTimestamp(ms: Long, compact: Boolean = true): String {
-    val pattern = if (compact) "yyyy-MM-dd HH:mm" else "yyyy-MM-dd HH:mm:ss XXX"
-    return Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault())
-        .format(DateTimeFormatter.ofPattern(pattern, Locale.US))
+    val fmt = if (compact) FMT_COMPACT else FMT_FULL
+    return Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).format(fmt)
 }
 
 fun formatTimeOfDay(ms: Long): String =
-    Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault())
-        .format(DateTimeFormatter.ofPattern("HH:mm", Locale.US))
+    Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).format(FMT_TIME)
 
 fun median(values: List<Double>): Double {
     if (values.isEmpty()) return 0.0
@@ -60,10 +62,15 @@ fun sleepDashboard(
     ignoreEmptyDays: Boolean,
     periodDays: Int
 ): SleepDashboard {
-    val filtered = all.filter { it.stopMs > afterMs }
+    val zone = ZoneId.systemDefault()
+    val filtered = if (afterMs <= 0L) all else all.filter { it.stopMs > afterMs }
     val count = filtered.size
     val avgSleep = if (count == 0) null else filtered.sumOf { it.lengthMs } / count
-    val perDay = filtered.groupBy { stopLocalDate(it) }.mapValues { (_, v) -> v.sumOf { it.lengthMs } }
+    val perDay = HashMap<LocalDate, Long>()
+    for (sleep in filtered) {
+        val d = Instant.ofEpochMilli(sleep.stopMs).atZone(zone).toLocalDate()
+        perDay[d] = (perDay[d] ?: 0L) + sleep.lengthMs
+    }
     val daily: Long? = when {
         perDay.isEmpty() -> null
         ignoreEmptyDays -> {
@@ -71,11 +78,15 @@ fun sleepDashboard(
             (if (useMedian) median(vals) else vals.average()).toLong()
         }
         else -> {
-            // Denominator =explicit period days, or span from first to last day (all-time).
             val denom = if (periodDays > 0) periodDays else {
-                val dates = perDay.keys
-                val span = (dates.max().toEpochDay() - dates.min().toEpochDay() + 1).toInt()
-                span.coerceAtLeast(1)
+                var minDay = Long.MAX_VALUE
+                var maxDay = Long.MIN_VALUE
+                for (d in perDay.keys) {
+                    val ed = d.toEpochDay()
+                    if (ed < minDay) minDay = ed
+                    if (ed > maxDay) maxDay = ed
+                }
+                (maxDay - minDay + 1).toInt().coerceAtLeast(1)
             }
             (perDay.values.sum().toDouble() / denom).toLong()
         }
@@ -90,30 +101,38 @@ fun sleepDashboardForWindow(all: List<SleepEntity>, windowDays: Int, useMedian: 
 }
 
 fun cumulativeAverage(values: List<Double>): List<Double> {
-    val out = mutableListOf<Double>()
+    val out = ArrayList<Double>(values.size)
     var sum = 0.0
     values.forEachIndexed { i, v ->
         sum += v
-        out += sum / (i + 1)
+        out.add(sum / (i + 1))
     }
     return out
 }
 
 fun cumulativeSum(values: List<Double>): List<Double> {
-    val out = mutableListOf<Double>()
+    val out = ArrayList<Double>(values.size)
     var sum = 0.0
-    values.forEach { sum += it; out += sum }
+    for (v in values) {
+        sum += v
+        out.add(sum)
+    }
     return out
 }
 
-/** Population variance of the values seen up to each index. */
+/** O(N) population variance of the values seen up to each index (Welford's online algorithm). */
 fun cumulativeVariance(values: List<Double>): List<Double> {
-    val out = mutableListOf<Double>()
-    val seen = mutableListOf<Double>()
+    val out = ArrayList<Double>(values.size)
+    var count = 0
+    var mean = 0.0
+    var m2 = 0.0
     for (v in values) {
-        seen += v
-        val mean = seen.average()
-        out += seen.sumOf { (it - mean) * (it - mean) } / seen.size
+        count++
+        val delta = v - mean
+        mean += delta / count
+        val delta2 = v - mean
+        m2 += delta * delta2
+        out.add(m2 / count)
     }
     return out
 }
@@ -133,21 +152,36 @@ data class SleepDaySeries(
 
 /** Day series over distinct stop dates (Plees GraphsActivity conventions). */
 fun sleepDaySeries(sleeps: List<SleepEntity>, idealHours: Double): SleepDaySeries {
-    val byDay = sleeps.groupBy { stopLocalDate(it) }.toSortedMap()
+    val zone = ZoneId.systemDefault()
+    val byDay = sleeps.groupBy { Instant.ofEpochMilli(it.stopMs).atZone(zone).toLocalDate() }.toSortedMap()
     val dates = byDay.keys.toList()
-    val lengths = dates.map { d -> byDay.getValue(d).sumOf { it.lengthMs } / 3600_000.0 }
-    val deficit = lengths.map { it - idealHours }
-    val startOffsets = dates.map { d ->
-        val t = byDay.getValue(d).minOf { it.startMs }
-        val ldt = msToLocalDateTime(t)
-        ldt.hour + ldt.minute / 60.0 + ldt.second / 3600.0
+    val n = dates.size
+    val lengths = ArrayList<Double>(n)
+    val deficit = ArrayList<Double>(n)
+    val startOffsets = ArrayList<Double>(n)
+    val stopOffsets = ArrayList<Double>(n)
+    val ratings = ArrayList<Double>(n)
+    for (d in dates) {
+        val list = byDay.getValue(d)
+        var sumLen = 0L
+        var minStart = Long.MAX_VALUE
+        var maxStop = Long.MIN_VALUE
+        var sumRating = 0
+        for (s in list) {
+            sumLen += s.lengthMs
+            if (s.startMs < minStart) minStart = s.startMs
+            if (s.stopMs > maxStop) maxStop = s.stopMs
+            sumRating += s.rating
+        }
+        val lenH = sumLen / 3600_000.0
+        lengths.add(lenH)
+        deficit.add(lenH - idealHours)
+        val startLdt = Instant.ofEpochMilli(minStart).atZone(zone).toLocalDateTime()
+        startOffsets.add(startLdt.hour + startLdt.minute / 60.0 + startLdt.second / 3600.0)
+        val stopLdt = Instant.ofEpochMilli(maxStop).atZone(zone).toLocalDateTime()
+        stopOffsets.add(stopLdt.hour + stopLdt.minute / 60.0 + stopLdt.second / 3600.0)
+        ratings.add(sumRating.toDouble() / list.size)
     }
-    val stopOffsets = dates.map { d ->
-        val t = byDay.getValue(d).maxOf { it.stopMs }
-        val ldt = msToLocalDateTime(t)
-        ldt.hour + ldt.minute / 60.0 + ldt.second / 3600.0
-    }
-    val ratings = dates.map { d -> byDay.getValue(d).map { it.rating.toDouble() }.average() }
     val variance = cumulativeVariance(lengths)
     return SleepDaySeries(
         dates = dates,

@@ -1,9 +1,11 @@
 package com.everydaytracker.app.ui.habits
 
 import android.widget.Toast
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,6 +18,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -38,6 +41,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -48,8 +52,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -60,10 +70,11 @@ import com.everydaytracker.app.data.GoalEntity
 import com.everydaytracker.app.data.newId
 import com.everydaytracker.app.habits.GoalStatus
 import com.everydaytracker.app.habits.HABIT_COLORS
+import com.everydaytracker.app.habits.HabitDot
+import com.everydaytracker.app.habits.ParsedHabit
 import com.everydaytracker.app.habits.bestStreak
 import com.everydaytracker.app.habits.currentStreak
 import com.everydaytracker.app.habits.dailyStats
-import com.everydaytracker.app.habits.dayStats
 import com.everydaytracker.app.habits.daysList
 import com.everydaytracker.app.habits.diffDays
 import com.everydaytracker.app.habits.fmtLocal
@@ -78,6 +89,7 @@ import com.everydaytracker.app.habits.habitPairings
 import com.everydaytracker.app.habits.isPausedOn
 import com.everydaytracker.app.habits.pairingLabel
 import com.everydaytracker.app.habits.parseLocalDateOrNull
+import com.everydaytracker.app.habits.scheduleText
 import com.everydaytracker.app.habits.summarize
 import com.everydaytracker.app.habits.toDateStr
 import com.everydaytracker.app.habits.todayLocal
@@ -96,38 +108,55 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
+import kotlin.math.abs
 
 @Composable
 fun GoalsScreen(nav: NavController) {
     val store = AppStore.get()
-    val habits by store.habits.collectAsStateWithLifecycle(initialValue = emptyList())
-    val completions by store.completions.collectAsStateWithLifecycle(initialValue = emptyList())
-    val goals by store.goals.collectAsStateWithLifecycle(initialValue = emptyList())
-    val links by store.goalLinks.collectAsStateWithLifecycle(initialValue = emptyList())
+    val parsedHabits by store.parsedHabits.collectAsStateWithLifecycle()
+    val completionIndex by store.completionIndex.collectAsStateWithLifecycle()
+    val goals by store.goals.collectAsStateWithLifecycle()
+    val links by store.goalLinks.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var filter by remember { mutableStateOf("all") }
     var pendingDelete by remember { mutableStateOf<GoalEntity?>(null) }
     val today = todayLocal()
 
-    val statusOf = { g: GoalEntity -> goalStatus(g, today) }
-    val counts = mapOf(
-        "all" to goals.size,
-        "active" to goals.count { statusOf(it) == GoalStatus.ACTIVE },
-        "upcoming" to goals.count { statusOf(it) == GoalStatus.UPCOMING },
-        "completed" to goals.count { statusOf(it) == GoalStatus.COMPLETED }
-    )
-    val filtered = goals.filter { g ->
-        when (filter) {
-            "active" -> statusOf(g) == GoalStatus.ACTIVE
-            "upcoming" -> statusOf(g) == GoalStatus.UPCOMING
-            "completed" -> statusOf(g) == GoalStatus.COMPLETED
-            else -> true
-        }
+    val linksByGoal = remember(links) {
+        links.groupBy { it.goalId }.mapValues { (_, list) -> list.sortedBy { it.position }.map { it.habitId } }
     }
-    val rank = { g: GoalEntity -> when (statusOf(g)) { GoalStatus.ACTIVE -> 0; GoalStatus.UPCOMING -> 1; GoalStatus.COMPLETED -> 2 } }
-    val sorted = filtered.sortedWith(compareBy<GoalEntity> { rank(it) }
-        .thenBy { g -> if (statusOf(g) == GoalStatus.COMPLETED) -(parseLocalDateOrNull(g.endDate)?.toEpochDay() ?: 0) else (parseLocalDateOrNull(g.endDate)?.toEpochDay() ?: 0) })
+    val counts = remember(goals, today) {
+        var active = 0; var upcoming = 0; var completed = 0
+        for (g in goals) {
+            when (goalStatus(g, today)) {
+                GoalStatus.ACTIVE -> active++
+                GoalStatus.UPCOMING -> upcoming++
+                GoalStatus.COMPLETED -> completed++
+            }
+        }
+        mapOf("all" to goals.size, "active" to active, "upcoming" to upcoming, "completed" to completed)
+    }
+    val sorted = remember(goals, filter, today) {
+        val statusByGoal = goals.associate { it.id to goalStatus(it, today) }
+        val filtered = goals.filter { g ->
+            val st = statusByGoal[g.id]
+            when (filter) {
+                "active" -> st == GoalStatus.ACTIVE
+                "upcoming" -> st == GoalStatus.UPCOMING
+                "completed" -> st == GoalStatus.COMPLETED
+                else -> true
+            }
+        }
+        filtered.sortedWith(
+            compareBy<GoalEntity> { g ->
+                when (statusByGoal[g.id]!!) { GoalStatus.ACTIVE -> 0; GoalStatus.UPCOMING -> 1; GoalStatus.COMPLETED -> 2 }
+            }.thenBy { g ->
+                val ed = parseLocalDateOrNull(g.endDate)?.toEpochDay() ?: 0L
+                if (statusByGoal[g.id] == GoalStatus.COMPLETED) -ed else ed
+            }
+        )
+    }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
         HabitsSubNav("goals", nav)
@@ -143,14 +172,17 @@ fun GoalsScreen(nav: NavController) {
         if (goals.isEmpty()) {
             EmptyState("No goals yet.\nPick a window and link habits to watch your pace.", "Create your first goal") { nav.navigate("goalEdit") }
         } else if (sorted.isEmpty()) {
-            EmptyState("No ${filter} goals right now.")
+            EmptyState("No $filter goals right now.")
         } else {
             sorted.forEach { goal ->
-                val linkedIds = links.filter { it.goalId == goal.id }.sortedBy { it.position }.map { it.habitId }
-                val m = remember(goal.id, habits, completions, links) { goalMetrics(goal, linkedIds, habits, completions, today) }
+                val linkedIds = linksByGoal[goal.id].orEmpty()
+                val m = remember(goal, linkedIds, parsedHabits, completionIndex, today) {
+                    goalMetrics(goal, linkedIds, parsedHabits, completionIndex, today)
+                }
+                val goalColor = remember(goal.color) { parseHexColor(goal.color) }
                 Card(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                     Column {
-                        Box(modifier = Modifier.fillMaxWidth().height(4.dp).background(parseHexColor(goal.color)))
+                        Box(modifier = Modifier.fillMaxWidth().height(4.dp).background(goalColor))
                         Column(modifier = Modifier.padding(12.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 ColorDot(goal.color, 14)
@@ -188,8 +220,8 @@ fun GoalsScreen(nav: NavController) {
                             }
                             Spacer(Modifier.height(8.dp))
                             Text("$dailyLabel — ${goalDailyLabel(goal, m)}", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                            ProgressBarRow("Daily", m.dailyPercent, "${m.dailyCompleted}/${m.dailyTarget}", parseHexColor(goal.color))
-                            ProgressBarRow("Overall", m.overallPercent, "${m.completedActions}/${m.totalTargetActions} actions", parseHexColor(goal.color))
+                            ProgressBarRow("Daily", m.dailyPercent, "${m.dailyCompleted}/${m.dailyTarget}", goalColor)
+                            ProgressBarRow("Overall", m.overallPercent, "${m.completedActions}/${m.totalTargetActions} actions", goalColor)
                             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
                                 Text("Pace: ", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                                 val paceText = when (m.status) {
@@ -207,19 +239,17 @@ fun GoalsScreen(nav: NavController) {
                                 })
                             }
                             if (m.status == GoalStatus.ACTIVE) {
-                                ProgressBarRow("", m.pacePercent.coerceAtMost(100), "${m.pacePercent}%", parseHexColor(goal.color))
+                                ProgressBarRow("", m.pacePercent.coerceAtMost(100), "${m.pacePercent}%", goalColor)
                             }
-                            // Timeline
                             Spacer(Modifier.height(6.dp))
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                                 items(m.dayCells.size) { idx ->
                                     val cell = m.dayCells[idx]
-                                    val base = parseHexColor(goal.color)
                                     val bg = when {
                                         cell.target == 0 -> MaterialTheme.colorScheme.surfaceContainerHighest
-                                        cell.percent >= 100 -> base
-                                        cell.percent >= 50 -> base.copy(alpha = 0.7f)
-                                        cell.percent > 0 -> base.copy(alpha = 0.4f)
+                                        cell.percent >= 100 -> goalColor
+                                        cell.percent >= 50 -> goalColor.copy(alpha = 0.7f)
+                                        cell.percent > 0 -> goalColor.copy(alpha = 0.4f)
                                         else -> MaterialTheme.colorScheme.surfaceContainerHighest
                                     }
                                     Box(
@@ -262,28 +292,34 @@ fun GoalsScreen(nav: NavController) {
 @Composable
 fun GoalEditScreen(nav: NavController, goalId: String?) {
     val store = AppStore.get()
-    val habits by store.habits.collectAsStateWithLifecycle(initialValue = emptyList())
+    val habits by store.habits.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var loaded by remember { mutableStateOf(goalId == null) }
-    var existing by remember { mutableStateOf<GoalEntity?>(null) }
+    val today = todayLocal()
+    val initialGoal = remember(goalId) {
+        if (goalId == null) null else store.goals.value.firstOrNull { it.id == goalId }
+    }
+    val initialLinks = remember(goalId) {
+        if (goalId == null) emptySet() else store.goalLinks.value.filter { it.goalId == goalId }.map { it.habitId }.toSet()
+    }
+    var loaded by remember { mutableStateOf(goalId == null || initialGoal != null) }
+    var existing by remember { mutableStateOf(initialGoal) }
 
-    var name by remember { mutableStateOf("") }
-    var color by remember { mutableStateOf("#10B981") }
-    var mode by remember { mutableStateOf("duration") } // duration | range
-    var startDate by remember { mutableStateOf(todayLocal()) }
+    var name by remember { mutableStateOf(initialGoal?.name ?: "") }
+    var color by remember { mutableStateOf(initialGoal?.color ?: "#10B981") }
+    var mode by remember { mutableStateOf(if (initialGoal != null) "range" else "duration") }
+    var startDate by remember { mutableStateOf(initialGoal?.let { parseLocalDateOrNull(it.startDate) } ?: today) }
     var durationText by remember { mutableStateOf("30") }
-    var endDate by remember { mutableStateOf(todayLocal().plusDays(29)) }
-    var linked by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var endDate by remember { mutableStateOf(initialGoal?.let { parseLocalDateOrNull(it.endDate) } ?: today.plusDays(29)) }
+    var linked by remember { mutableStateOf(initialLinks) }
     var error by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
 
-    val today = todayLocal()
     val durationDays = durationText.toIntOrNull()?.coerceIn(1, 3650) ?: 1
     val effectiveEnd = if (mode == "duration") startDate.plusDays((durationDays - 1).toLong()) else endDate
 
-    androidx.compose.runtime.LaunchedEffect(goalId) {
-        if (goalId != null) {
+    LaunchedEffect(goalId) {
+        if (goalId != null && initialGoal == null) {
             val g = withContext(Dispatchers.IO) { store.db.goalDao().getAll().firstOrNull { it.id == goalId } }
             existing = g
             if (g != null) {
@@ -297,7 +333,7 @@ fun GoalEditScreen(nav: NavController, goalId: String?) {
         loaded = true
     }
 
-    val nonDeleted = habits.filter { !it.isDeleted }
+    val nonDeleted = remember(habits) { habits.filter { !it.isDeleted } }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
         ScreenTopBar(if (goalId == null) "New goal" else "Edit goal", onBack = { nav.popBackStack() })
@@ -351,7 +387,6 @@ fun GoalEditScreen(nav: NavController, goalId: String?) {
             Text("${(diffDays(endDate, startDate) + 1).coerceAtLeast(1)} inclusive days selected", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
         }
 
-        // Live preview
         Card(modifier = Modifier.fillMaxWidth().padding(top = 16.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
             Column(modifier = Modifier.padding(12.dp)) {
                 Text(name.trim().ifBlank { "Untitled goal" }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
@@ -421,11 +456,40 @@ fun GoalEditScreen(nav: NavController, goalId: String?) {
     }
 }
 
+private data class MatrixRow(
+    val parsed: ParsedHabit,
+    val avg30: Int,
+    val curStreak: Int,
+    val bestStreak: Int,
+    val total: Int,
+    val dots: List<HabitDot>
+)
+
+@Composable
+private fun HabitDotsStrip(dots: List<HabitDot>) {
+    val unscheduled = Color.Gray.copy(alpha = 0.4f)
+    val doneColor = Color(0xFF10B981)
+    val missedColor = Color(0xFFF43F5E).copy(alpha = 0.3f)
+    val dotDp = 12.dp
+    val gapDp = 3.dp
+    val totalWidth = dotDp * dots.size + gapDp * (dots.size - 1).coerceAtLeast(0)
+    Canvas(modifier = Modifier.width(totalWidth).height(dotDp)) {
+        val sz = dotDp.toPx()
+        val gap = gapDp.toPx()
+        val cr = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+        for (i in dots.indices) {
+            val dot = dots[i]
+            val c = when { !dot.scheduled -> unscheduled; dot.completed -> doneColor; else -> missedColor }
+            drawRoundRect(color = c, topLeft = Offset(i * (sz + gap), 0f), size = Size(sz, sz), cornerRadius = cr)
+        }
+    }
+}
+
 @Composable
 fun HabitAnalyticsScreen(nav: NavController) {
     val store = AppStore.get()
-    val habits by store.habits.collectAsStateWithLifecycle(initialValue = emptyList())
-    val completions by store.completions.collectAsStateWithLifecycle(initialValue = emptyList())
+    val parsedHabits by store.parsedHabits.collectAsStateWithLifecycle()
+    val completionIndex by store.completionIndex.collectAsStateWithLifecycle()
     val today = todayLocal()
     var rangeDays by remember { mutableIntStateOf(30) }
     var corrDays by remember { mutableIntStateOf(60) }
@@ -433,7 +497,52 @@ fun HabitAnalyticsScreen(nav: NavController) {
     var heatMenuOpen by remember { mutableStateOf(false) }
     var selectedHeatDate by remember { mutableStateOf<LocalDate?>(null) }
 
-    val nonDeleted = habits.filter { !it.isDeleted }
+    val nonDeleted = remember(parsedHabits) { parsedHabits.filter { !it.habit.isDeleted } }
+    val trendData = remember(nonDeleted, completionIndex, rangeDays, today) {
+        val start = today.minusDays((rangeDays - 1).toLong())
+        val days = dailyStats(nonDeleted, completionIndex, start, today)
+        val summary = summarize(days)
+        val bars = days.map { fmtLocal(it.date, "MMM d") to if (it.hasData) it.percent else null }
+        Triple(days, summary, bars)
+    }
+    val rhythm = remember(nonDeleted, completionIndex, today) {
+        weeklyRhythm(nonDeleted, completionIndex, 30, today)
+    }
+    val matrixRows = remember(nonDeleted, completionIndex, today) {
+        val start30 = today.minusDays(29)
+        nonDeleted.map { p ->
+            val doneSet = completionIndex.byHabit[p.habit.id]
+            val s30 = summarize(dailyStats(nonDeleted, completionIndex, start30, today, p.habit.id))
+            val cur = currentStreak(p, doneSet, today)
+            val best = bestStreak(p, doneSet, today)
+            val total = doneSet?.size ?: 0
+            val dots = habitDots(p, doneSet, 30, today)
+            MatrixRow(p, s30.averagePercent, cur, best, total, dots)
+        }.sortedWith(
+            compareByDescending<MatrixRow> { it.curStreak }
+                .thenByDescending { it.avg30 }
+                .thenBy { it.parsed.habit.name.lowercase() }
+        )
+    }
+    val endMonday = remember(today) { today.minusDays(((today.dayOfWeek.value + 6) % 7).toLong()) }
+    val startMonday = remember(endMonday) { endMonday.minusWeeks(51) }
+    val heatData = remember(nonDeleted, completionIndex, startMonday, today, heatHabitId) {
+        val list = dailyStats(nonDeleted, completionIndex, startMonday, today, heatHabitId)
+        val map = list.associateBy { it.date }
+        val sum = summarize(list)
+        Pair(map, sum)
+    }
+    val pairings = remember(nonDeleted, completionIndex, today) {
+        habitPairings(nonDeleted, completionIndex, 60, today, 3)
+    }
+    val corrs = remember(nonDeleted, completionIndex, corrDays, today) {
+        habitCorrelations(nonDeleted, completionIndex, corrDays, today)
+    }
+
+    val emptyCellColor = MaterialTheme.colorScheme.surfaceContainerHighest
+    val todayBorderColor = MaterialTheme.colorScheme.onSurface
+    val density = LocalDensity.current
+
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
         HabitsSubNav("analytics", nav)
         SectionHeader("Analytics", "Patterns, not guesswork")
@@ -441,22 +550,17 @@ fun HabitAnalyticsScreen(nav: NavController) {
         // Completion trend
         Card(modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
             Column(modifier = Modifier.padding(14.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Completion trend", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                }
+                Text("Completion trend", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 8.dp)) {
                     listOf(7 to "7D", 30 to "30D", 90 to "90D", 365 to "1Y").forEach { (d, label) ->
                         ChipRowOption(label, rangeDays == d) { rangeDays = d }
                     }
                 }
-                val start = today.minusDays((rangeDays - 1).toLong())
-                val days = dailyStats(nonDeleted, completions, start, today)
-                val summary = summarize(days)
+                val summary = trendData.second
                 if (summary.activeDays == 0) {
                     Text("No habits were scheduled in this range.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
-                    val bars = days.map { fmtLocal(it.date, "MMM d") to if (it.hasData) it.percent else null }
-                    PercentBars(bars)
+                    PercentBars(trendData.third)
                     if (summary.totalCompleted == 0) {
                         Text("No completions yet in this range — check off a habit to get started.", color = Color(0xFFD97706), style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 8.dp))
                     }
@@ -473,7 +577,6 @@ fun HabitAnalyticsScreen(nav: NavController) {
         // Weekly rhythm
         Card(modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
             Column(modifier = Modifier.padding(14.dp)) {
-                val rhythm = remember(nonDeleted, completions) { weeklyRhythm(nonDeleted, completions, 30, today) }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Weekly rhythm", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                     BadgePill("${rhythm.trackedDays} days", MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.colorScheme.onSurfaceVariant)
@@ -504,33 +607,23 @@ fun HabitAnalyticsScreen(nav: NavController) {
                     Text("Habit matrix", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                     BadgePill("${nonDeleted.size} habits", MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                if (nonDeleted.isEmpty()) {
+                if (matrixRows.isEmpty()) {
                     Text("No habits yet — create one from the Overview tab.", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
                 } else {
-                    val rows = nonDeleted.map { h ->
-                        val s30 = summarize(dailyStats(nonDeleted, completions, today.minusDays(29), today, h.id))
-                        val cur = currentStreak(h, completions, today)
-                        val best = bestStreak(h, completions, today)
-                        val total = completions.count { it.habitId == h.id }
-                        Triple(h, Triple(s30.averagePercent, cur, best), total)
-                    }.sortedWith(compareByDescending<Triple<com.everydaytracker.app.data.HabitEntity, Triple<Int, Int, Int>, Int>> { it.second.second }
-                        .thenByDescending { it.second.first }.thenBy { it.first.name.lowercase() })
-                    rows.forEach { (h, stats, total) ->
+                    matrixRows.forEach { row ->
+                        val h = row.parsed.habit
                         Column(modifier = Modifier.padding(vertical = 8.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 ColorDot(h.color, 12)
                                 Text(" ${h.name}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                Text("$total total", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("${row.total} total", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                             Text(
-                                "${if (h.daysList().isEmpty()) "Daily" else com.everydaytracker.app.habits.scheduleText(h)} • 30d ${stats.first}% • Streak ${stats.second}d • Best ${stats.third}d",
+                                "${if (h.daysList().isEmpty()) "Daily" else scheduleText(h)} • 30d ${row.avg30}% • Streak ${row.curStreak}d • Best ${row.bestStreak}d",
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            Row(modifier = Modifier.padding(top = 6.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                                habitDots(h, completions, 30, today).forEach { dot ->
-                                    val c = when { !dot.scheduled -> Color.Gray.copy(alpha = 0.4f); dot.completed -> Color(0xFF10B981); else -> Color(0xFFF43F5E).copy(alpha = 0.3f) }
-                                    Box(modifier = Modifier.size(12.dp).clip(RoundedCornerShape(3.dp)).background(c))
-                                }
+                            Box(modifier = Modifier.padding(top = 6.dp).horizontalScroll(rememberScrollState())) {
+                                HabitDotsStrip(row.dots)
                             }
                         }
                     }
@@ -539,19 +632,19 @@ fun HabitAnalyticsScreen(nav: NavController) {
             }
         }
 
-        // Consistency heatmap (52 weeks)
+        // Consistency heatmap (52 weeks) — single Canvas instead of 364 Box composables.
         Card(modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
             Column(modifier = Modifier.padding(14.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("Consistency — last year", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                     Box {
                         TextButton(onClick = { heatMenuOpen = true }) {
-                            Text(heatHabitId?.let { id -> nonDeleted.firstOrNull { it.id == id }?.name } ?: "All habits")
+                            Text(heatHabitId?.let { id -> nonDeleted.firstOrNull { it.habit.id == id }?.habit?.name } ?: "All habits")
                         }
                         DropdownMenu(expanded = heatMenuOpen, onDismissRequest = { heatMenuOpen = false }) {
                             DropdownMenuItem(text = { Text("All habits") }, onClick = { heatHabitId = null; heatMenuOpen = false })
-                            nonDeleted.forEach { h ->
-                                DropdownMenuItem(text = { Text(h.name) }, onClick = { heatHabitId = h.id; heatMenuOpen = false })
+                            nonDeleted.forEach { p ->
+                                DropdownMenuItem(text = { Text(p.habit.name) }, onClick = { heatHabitId = p.habit.id; heatMenuOpen = false })
                             }
                         }
                     }
@@ -559,33 +652,55 @@ fun HabitAnalyticsScreen(nav: NavController) {
                 if (nonDeleted.isEmpty()) {
                     Text("No habits to map yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {
-                    val endMonday = today.minusDays(((today.dayOfWeek.value + 6) % 7).toLong())
-                    val startMonday = endMonday.minusWeeks(51)
-                    val statsByDate = remember(nonDeleted, completions, heatHabitId) {
-                        dailyStats(nonDeleted, completions, startMonday, today, heatHabitId).associateBy { it.date }
-                    }
-                    Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                        for (week in 0 until 52) {
-                            Column(verticalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.padding(end = 3.dp)) {
+                    val statsByDate = heatData.first
+                    val sum = heatData.second
+                    val cellDp = 13.dp
+                    val gapDp = 3.dp
+                    val stepPx = with(density) { (cellDp + gapDp).toPx() }
+                    val heatW = cellDp * 52 + gapDp * 51
+                    val heatH = cellDp * 7 + gapDp * 6
+                    val green = Color(0xFF10B981)
+                    val g80 = green.copy(alpha = 0.8f)
+                    val g60 = green.copy(alpha = 0.6f)
+                    val g40 = green.copy(alpha = 0.4f)
+                    val g20 = green.copy(alpha = 0.2f)
+                    val zeroColor = Color.Gray.copy(alpha = 0.35f)
+                    Box(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                        Canvas(
+                            modifier = Modifier.width(heatW).height(heatH)
+                                .pointerInput(startMonday, today) {
+                                    detectTapGestures { offset ->
+                                        val week = (offset.x / stepPx).toInt().coerceIn(0, 51)
+                                        val dow = (offset.y / stepPx).toInt().coerceIn(0, 6)
+                                        val d = startMonday.plusDays((week * 7 + dow).toLong())
+                                        if (!d.isAfter(today)) selectedHeatDate = d
+                                    }
+                                }
+                        ) {
+                            val sz = cellDp.toPx()
+                            val step = (cellDp + gapDp).toPx()
+                            val cr = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+                            val stroke = Stroke(width = 1.dp.toPx())
+                            for (week in 0 until 52) {
+                                val x = week * step
                                 for (dow in 0 until 7) {
                                     val date = startMonday.plusDays((week * 7 + dow).toLong())
+                                    if (date.isAfter(today)) continue
                                     val st = statsByDate[date]
-                                    val future = date.isAfter(today)
                                     val bg = when {
-                                        future -> Color.Transparent
-                                        st == null || !st.hasData -> MaterialTheme.colorScheme.surfaceContainerHighest
-                                        st.percent >= 100 -> Color(0xFF10B981)
-                                        st.percent >= 75 -> Color(0xFF10B981).copy(alpha = 0.8f)
-                                        st.percent >= 50 -> Color(0xFF10B981).copy(alpha = 0.6f)
-                                        st.percent >= 25 -> Color(0xFF10B981).copy(alpha = 0.4f)
-                                        st.percent > 0 -> Color(0xFF10B981).copy(alpha = 0.2f)
-                                        else -> Color.Gray.copy(alpha = 0.35f)
+                                        st == null || !st.hasData -> emptyCellColor
+                                        st.percent >= 100 -> green
+                                        st.percent >= 75 -> g80
+                                        st.percent >= 50 -> g60
+                                        st.percent >= 25 -> g40
+                                        st.percent > 0 -> g20
+                                        else -> zeroColor
                                     }
-                                    Box(
-                                        modifier = Modifier.size(13.dp).clip(RoundedCornerShape(3.dp)).background(bg)
-                                            .then(if (date == today) Modifier.border(1.dp, MaterialTheme.colorScheme.onSurface, RoundedCornerShape(3.dp)) else Modifier)
-                                            .clickable(enabled = !future) { selectedHeatDate = date }
-                                    )
+                                    val topLeft = Offset(x, dow * step)
+                                    drawRoundRect(color = bg, topLeft = topLeft, size = Size(sz, sz), cornerRadius = cr)
+                                    if (date == today) {
+                                        drawRoundRect(color = todayBorderColor, topLeft = topLeft, size = Size(sz, sz), cornerRadius = cr, style = stroke)
+                                    }
                                 }
                             }
                         }
@@ -601,12 +716,10 @@ fun HabitAnalyticsScreen(nav: NavController) {
                     Row(modifier = Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("Less", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         listOf(0.05f, 0.25f, 0.45f, 0.7f, 1f).forEach { a ->
-                            Box(modifier = Modifier.size(11.dp).clip(RoundedCornerShape(2.dp)).background(Color(0xFF10B981).copy(alpha = a)))
+                            Box(modifier = Modifier.size(11.dp).clip(RoundedCornerShape(2.dp)).background(green.copy(alpha = a)))
                         }
                         Text("More", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    val window = dailyStats(nonDeleted, completions, startMonday, today, heatHabitId)
-                    val sum = summarize(window)
                     Text(
                         "${sum.totalCompleted} completions • ${sum.activeDays} scheduled days • ${sum.averagePercent}% average (last 52 weeks)",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp)
@@ -616,10 +729,7 @@ fun HabitAnalyticsScreen(nav: NavController) {
             }
         }
 
-        // Heatmap orientation note: web draws columns as weeks; ours rows — same data, rotated for phones.
-
         // Pairings
-        val pairings = remember(nonDeleted, completions) { habitPairings(nonDeleted, completions, 60, today, 3) }
         if (pairings.isNotEmpty()) {
             Card(modifier = Modifier.fillMaxWidth().padding(bottom = 14.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                 Column(modifier = Modifier.padding(14.dp)) {
@@ -630,9 +740,9 @@ fun HabitAnalyticsScreen(nav: NavController) {
                     pairings.forEach { p ->
                         val pillColor = when { p.rate >= 70 -> Color(0xFF059669); p.rate >= 40 -> Color(0xFFD97706); else -> Color(0xFFE11D48) }
                         Row(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                                 ColorDot(p.habitA.color, 12); ColorDot(p.habitB.color, 12)
-                                Text(" ${p.habitA.name} + ${p.habitB.name}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(" ${p.habitA.name} + ${p.habitB.name}", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             BadgePill("${p.rate}%", pillColor.copy(alpha = 0.15f), pillColor)
                         }
@@ -652,7 +762,6 @@ fun HabitAnalyticsScreen(nav: NavController) {
                         ChipRowOption(label, corrDays == d) { corrDays = d }
                     }
                 }
-                val corrs = remember(nonDeleted, completions, corrDays) { habitCorrelations(nonDeleted, completions, corrDays, today) }
                 if (corrs.isEmpty()) {
                     Text("Not enough habits/data yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 } else {

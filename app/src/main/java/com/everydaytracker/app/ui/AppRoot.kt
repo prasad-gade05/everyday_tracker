@@ -1,6 +1,9 @@
 package com.everydaytracker.app.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -15,13 +18,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -35,7 +38,6 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.everydaytracker.app.data.AppStore
-import com.everydaytracker.app.settings.AppSettings
 import com.everydaytracker.app.ui.habits.GoalEditScreen
 import com.everydaytracker.app.ui.habits.GoalsScreen
 import com.everydaytracker.app.ui.habits.HabitAnalyticsScreen
@@ -65,42 +67,46 @@ import com.everydaytracker.app.ui.sleep.SleepStatsScreen
 private val GreenPrimary = Color(0xFF166534)
 private val DarkGreenPrimary = Color(0xFF86EFAC)
 
+private val DarkScheme = darkColorScheme(
+    primary = DarkGreenPrimary, onPrimary = Color(0xFF052E16),
+    primaryContainer = Color(0xFF14532D), onPrimaryContainer = Color(0xFF86EFAC),
+    background = Color(0xFF0B0D10), surface = Color(0xFF12161B),
+    surfaceContainerLow = Color(0xFF161B21), surfaceContainer = Color(0xFF1B2129),
+    surfaceContainerHigh = Color(0xFF222A34)
+)
+
+private val LightScheme = lightColorScheme(
+    primary = GreenPrimary, onPrimary = Color.White,
+    primaryContainer = Color(0xFF86EFAC), onPrimaryContainer = Color(0xFF00331A),
+    background = Color(0xFFF7F8F7), surface = Color.White,
+    surfaceContainerLow = Color(0xFFEFF3EF), surfaceContainer = Color(0xFFE7EEE7),
+    surfaceContainerHigh = Color(0xFFDCE7DC)
+)
+
 @Composable
 fun AppRoot(pendingTab: State<String?>) {
     val store = AppStore.get()
-    val settings by store.settings.collectAsStateWithLifecycle(initialValue = AppSettings())
-    val dark = when (settings.themeMode) {
+    val settings by store.settingsState.collectAsStateWithLifecycle()
+    val sysDark = isSystemInDarkTheme()
+    val dark = when (settings?.themeMode) {
         "dark" -> true
         "light" -> false
-        else -> androidx.compose.foundation.isSystemInDarkTheme()
+        else -> sysDark
     }
-    val scheme = if (dark) {
-        darkColorScheme(
-            primary = DarkGreenPrimary, onPrimary = Color(0xFF052E16),
-            primaryContainer = Color(0xFF14532D), onPrimaryContainer = Color(0xFF86EFAC),
-            background = Color(0xFF0B0D10), surface = Color(0xFF12161B),
-            surfaceContainerLow = Color(0xFF161B21), surfaceContainer = Color(0xFF1B2129),
-            surfaceContainerHigh = Color(0xFF222A34)
-        )
-    } else {
-        lightColorScheme(
-            primary = GreenPrimary, onPrimary = Color.White,
-            primaryContainer = Color(0xFF86EFAC), onPrimaryContainer = Color(0xFF00331A),
-            background = Color(0xFFF7F8F7), surface = Color.White,
-            surfaceContainerLow = Color(0xFFEFF3EF), surfaceContainer = Color(0xFFE7EEE7),
-            surfaceContainerHigh = Color(0xFFDCE7DC)
-        )
-    }
-    MaterialTheme(colorScheme = scheme) {
-        if (!settings.onboardingDone) {
-            androidx.compose.material3.Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
-            OnboardingScreen(onFinish = {
-                val s = store
-                // persist via coroutine in screen? Onboarding calls back here; launch through settings flow update in IO.
-                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                    s.settingsRepo.update { it.copy(onboardingDone = true) }
-                }
-            })
+    MaterialTheme(colorScheme = if (dark) DarkScheme else LightScheme) {
+        val loadedSettings = settings
+        if (loadedSettings == null) {
+            // Avoid flashing OnboardingScreen during the brief initial DataStore read.
+            Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {}
+            return@MaterialTheme
+        }
+        if (!loadedSettings.onboardingDone) {
+            Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
+                OnboardingScreen(onFinish = {
+                    store.scope.launch {
+                        store.settingsRepo.update { it.copy(onboardingDone = true) }
+                    }
+                })
             }
             return@MaterialTheme
         }
@@ -115,18 +121,24 @@ private fun AppNav(pendingTab: State<String?>) {
     val route = backStack?.destination?.route ?: "habits"
     val isTopLevel = route in listOf("habits", "habits/goals", "habits/analytics", "mood", "sleep", "settings")
 
+    fun navigateTab(dest: String) {
+        nav.navigate(dest) {
+            popUpTo(nav.graph.findStartDestination().id) {
+                inclusive = false
+                saveState = true
+            }
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
+
     LaunchedEffect(pendingTab.value) {
         val tab = pendingTab.value ?: return@LaunchedEffect
         val dest = when (tab) {
             "habits" -> "habits"; "mood" -> "mood"; "sleep" -> "sleep"; "settings" -> "settings"
             else -> null
         }
-        if (dest != null) {
-            nav.navigate(dest) {
-                popUpTo(nav.graph.findStartDestination().id) { inclusive = false }
-                launchSingleTop = true
-            }
-        }
+        if (dest != null) navigateTab(dest)
     }
 
     Scaffold(
@@ -135,25 +147,25 @@ private fun AppNav(pendingTab: State<String?>) {
                 NavigationBar {
                     NavigationBarItem(
                         selected = route.startsWith("habits"),
-                        onClick = { nav.navigate("habits") { popUpTo(nav.graph.findStartDestination().id); launchSingleTop = true } },
+                        onClick = { navigateTab("habits") },
                         icon = { Icon(Icons.Filled.CheckCircle, contentDescription = "Habits") },
                         label = { Text("Habits") }
                     )
                     NavigationBarItem(
                         selected = route.startsWith("mood"),
-                        onClick = { nav.navigate("mood") { popUpTo(nav.graph.findStartDestination().id); launchSingleTop = true } },
+                        onClick = { navigateTab("mood") },
                         icon = { Icon(Icons.Filled.Mood, contentDescription = "Mood") },
                         label = { Text("Mood") }
                     )
                     NavigationBarItem(
                         selected = route.startsWith("sleep"),
-                        onClick = { nav.navigate("sleep") { popUpTo(nav.graph.findStartDestination().id); launchSingleTop = true } },
+                        onClick = { navigateTab("sleep") },
                         icon = { Icon(Icons.Filled.Bedtime, contentDescription = "Sleep") },
                         label = { Text("Sleep") }
                     )
                     NavigationBarItem(
                         selected = route == "settings",
-                        onClick = { nav.navigate("settings") { popUpTo(nav.graph.findStartDestination().id); launchSingleTop = true } },
+                        onClick = { navigateTab("settings") },
                         icon = { Icon(Icons.Filled.Settings, contentDescription = "Settings") },
                         label = { Text("Settings") }
                     )
@@ -162,7 +174,14 @@ private fun AppNav(pendingTab: State<String?>) {
         }
     ) { padding ->
         Box(modifier = Modifier.fillMaxSize().padding(padding).statusBarsPadding()) {
-            NavHost(navController = nav, startDestination = "habits") {
+            NavHost(
+                navController = nav,
+                startDestination = "habits",
+                enterTransition = { EnterTransition.None },
+                exitTransition = { ExitTransition.None },
+                popEnterTransition = { EnterTransition.None },
+                popExitTransition = { ExitTransition.None }
+            ) {
                 // Habits
                 composable("habits") { HabitsOverviewScreen(nav) }
                 composable("habits/goals") { GoalsScreen(nav) }

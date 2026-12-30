@@ -108,28 +108,41 @@ fun MoodLoggerScreen(nav: NavController, dateParam: String?, itemId: String?, st
     val store = AppStore.get()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val items by store.moodItems.collectAsStateWithLifecycle(initialValue = emptyList())
-    val tags by store.tags.collectAsStateWithLifecycle(initialValue = emptyList())
-    val categories by store.tagCategories.collectAsStateWithLifecycle(initialValue = emptyList())
-    val people by store.people.collectAsStateWithLifecycle(initialValue = emptyList())
-    val itemTags by store.moodItemTags.collectAsStateWithLifecycle(initialValue = emptyList())
-    val itemPeople by store.moodItemPeople.collectAsStateWithLifecycle(initialValue = emptyList())
-    val sleeps by store.sleeps.collectAsStateWithLifecycle(initialValue = emptyList())
-    val settings by store.settings.collectAsStateWithLifecycle(initialValue = AppSettings())
+    val items by store.moodItems.collectAsStateWithLifecycle()
+    val tags by store.tags.collectAsStateWithLifecycle()
+    val categories by store.tagCategories.collectAsStateWithLifecycle()
+    val people by store.people.collectAsStateWithLifecycle()
+    val tagIdsByItem by store.moodTagIdsByItem.collectAsStateWithLifecycle()
+    val personIdsByItem by store.moodPersonIdsByItem.collectAsStateWithLifecycle()
+    val tagById by store.tagById.collectAsStateWithLifecycle()
+    val personById by store.personById.collectAsStateWithLifecycle()
+    val sleeps by store.sleeps.collectAsStateWithLifecycle()
+    val settings by store.settings.collectAsStateWithLifecycle(initialValue = store.currentSettings)
 
     val isEdit = itemId != null
-    var loaded by remember { mutableStateOf(false) }
-    var existing by remember { mutableStateOf<MoodItemEntity?>(null) }
+    val initialItem = remember(itemId) {
+        if (!isEdit) null else store.moodItems.value.firstOrNull { it.id == itemId }
+    }
+    var loaded by remember { mutableStateOf(!isEdit || initialItem != null) }
+    var existing by remember { mutableStateOf(initialItem) }
 
-    var rating by remember { mutableStateOf<MoodRating?>(null) }
-    var emotions by remember { mutableStateOf<Set<String>>(emptySet()) }
-    var tagOrder by remember { mutableStateOf<List<String>>(emptyList()) }
-    var personOrder by remember { mutableStateOf<List<String>>(emptyList()) }
-    var menstruation by remember { mutableStateOf<MenstruationFlow?>(null) }
-    var message by remember { mutableStateOf("") }
+    var rating by remember { mutableStateOf(initialItem?.let { MoodRating.fromKey(it.rating) }) }
+    var emotions by remember { mutableStateOf(initialItem?.emotionKeys()?.toSet() ?: emptySet()) }
+    var tagOrder by remember {
+        mutableStateOf(if (initialItem != null) store.moodTagIdsByItem.value[initialItem.id].orEmpty() else emptyList())
+    }
+    var personOrder by remember {
+        mutableStateOf(if (initialItem != null) store.moodPersonIdsByItem.value[initialItem.id].orEmpty() else emptyList())
+    }
+    var menstruation by remember { mutableStateOf(initialItem?.let { MenstruationFlow.fromKey(it.menstruation) }) }
+    var message by remember { mutableStateOf(initialItem?.message ?: "") }
     var dateTime by remember {
         mutableStateOf(
-            (parseLocalDateOrNull(dateParam) ?: LocalDate.now()).atTime(LocalTime.now()).withSecond(0).withNano(0)
+            if (initialItem != null) {
+                java.time.Instant.ofEpochMilli(initialItem.dateTimeMs).atZone(ZoneId.systemDefault()).toLocalDateTime().withSecond(0).withNano(0)
+            } else {
+                (parseLocalDateOrNull(dateParam) ?: LocalDate.now()).atTime(LocalTime.now()).withSecond(0).withNano(0)
+            }
         )
     }
     var disabledSteps by remember { mutableStateOf<Set<LoggerStep>>(emptySet()) }
@@ -151,7 +164,7 @@ fun MoodLoggerScreen(nav: NavController, dateParam: String?, itemId: String?, st
     var recoveryChecked by remember { mutableStateOf(false) }
 
     LaunchedEffect(itemId) {
-        if (isEdit) {
+        if (isEdit && initialItem == null) {
             val item = withContext(Dispatchers.IO) { store.db.moodDao().getItem(itemId!!) }
             existing = item
             if (item != null) {
@@ -182,21 +195,20 @@ fun MoodLoggerScreen(nav: NavController, dateParam: String?, itemId: String?, st
         recoveryChecked = true
         val startStep = LoggerStep.fromKey(stepParam)
         if (startStep != null) {
-            // resolved after steps computed below via a pending flag
             pendingStartStep = startStep
         }
     }
 
     // Steps resolution (Pixy ordering, no sleep slide, no photos step in text-only mode)
     val entryDate = dateTime.toLocalDate()
-    val computedSteps = remember(isEdit, settings, items, existing, dateTime, reminderHandled, disabledSteps) {
+    val computedSteps = remember(isEdit, settings, items, existing, dateTime, reminderHandled, disabledSteps, tagIdsByItem, personIdsByItem) {
         val steps = mutableListOf(LoggerStep.RATING)
         val enabled = settings.enabledSteps
         if (isEdit) {
             if (existing?.menstruation != null) steps += LoggerStep.MENSTRUATION
             if (enabled.contains("emotions") || existing?.emotionKeys()?.isNotEmpty() == true) steps += LoggerStep.EMOTIONS
-            if (enabled.contains("tags") || (existing != null && itemTags.any { it.itemId == existing!!.id })) steps += LoggerStep.TAGS
-            if (enabled.contains("people") || (existing != null && itemPeople.any { it.itemId == existing!!.id })) steps += LoggerStep.PEOPLE
+            if (enabled.contains("tags") || (existing != null && !tagIdsByItem[existing!!.id].isNullOrEmpty())) steps += LoggerStep.TAGS
+            if (enabled.contains("people") || (existing != null && !personIdsByItem[existing!!.id].isNullOrEmpty())) steps += LoggerStep.PEOPLE
             if (enabled.contains("message") || existing?.message?.isNotBlank() == true) steps += LoggerStep.MESSAGE
         } else {
             val dayHasMenstruation = items.any { it.date == entryDate.toDateStr() && it.menstruation != null }
@@ -220,9 +232,10 @@ fun MoodLoggerScreen(nav: NavController, dateParam: String?, itemId: String?, st
         }
     }
 
-    // Persist draft recovery on change (after load).
+    // Persist draft recovery debounced so typing notes never stalls the UI thread.
     LaunchedEffect(rating, emotions, tagOrder, personOrder, menstruation, message, dateTime, stepIndex, loaded) {
         if (!loaded) return@LaunchedEffect
+        kotlinx.coroutines.delay(300)
         val o = JSONObject().apply {
             put("itemId", itemId ?: "")
             put("rating", rating?.key ?: "")
@@ -271,8 +284,8 @@ fun MoodLoggerScreen(nav: NavController, dateParam: String?, itemId: String?, st
             menstruation = chosenMenstruation?.key,
             createdAtMs = existing?.createdAtMs ?: System.currentTimeMillis()
         )
-        val validTagIds = tagOrder.filter { tid -> tags.any { it.id == tid } }
-        val validPersonIds = personOrder.filter { pid -> people.any { it.id == pid } }
+        val validTagIds = tagOrder.filter { tagById.containsKey(it) }
+        val validPersonIds = personOrder.filter { personById.containsKey(it) }
         recoveryPrefs(context).edit().remove("draft").apply()
         scope.launch(Dispatchers.IO) {
             store.saveMoodItem(entity, validTagIds, validPersonIds)
@@ -919,15 +932,15 @@ private fun ReminderStep(settings: AppSettings, onDone: () -> Unit) {
 @Composable
 fun EntrySummaryScreen(nav: NavController, itemId: String) {
     val store = AppStore.get()
-    val items by store.moodItems.collectAsStateWithLifecycle(initialValue = emptyList())
-    val tags by store.tags.collectAsStateWithLifecycle(initialValue = emptyList())
-    val people by store.people.collectAsStateWithLifecycle(initialValue = emptyList())
-    val itemTags by store.moodItemTags.collectAsStateWithLifecycle(initialValue = emptyList())
-    val itemPeople by store.moodItemPeople.collectAsStateWithLifecycle(initialValue = emptyList())
-    val sleeps by store.sleeps.collectAsStateWithLifecycle(initialValue = emptyList())
-    val settings by store.settings.collectAsStateWithLifecycle(initialValue = AppSettings())
+    val items by store.moodItems.collectAsStateWithLifecycle()
+    val tagById by store.tagById.collectAsStateWithLifecycle()
+    val personById by store.personById.collectAsStateWithLifecycle()
+    val tagIdsByItem by store.moodTagIdsByItem.collectAsStateWithLifecycle()
+    val personIdsByItem by store.moodPersonIdsByItem.collectAsStateWithLifecycle()
+    val sleeps by store.sleeps.collectAsStateWithLifecycle()
+    val settings by store.settings.collectAsStateWithLifecycle(initialValue = store.currentSettings)
 
-    val item = items.firstOrNull { it.id == itemId }
+    val item = remember(items, itemId) { items.firstOrNull { it.id == itemId } }
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp)) {
         if (item == null) {
             Text("Entry saved.", style = MaterialTheme.typography.headlineSmall)
@@ -969,13 +982,11 @@ fun EntrySummaryScreen(nav: NavController, itemId: String) {
                 }
             }
             SummaryTile("People") {
-                val pIds = itemPeople.filter { it.itemId == item.id }.sortedBy { it.position }.map { it.personId }
-                val names = pIds.mapNotNull { pid -> people.firstOrNull { it.id == pid }?.name }
+                val names = personIdsByItem[item.id].orEmpty().mapNotNull { personById[it]?.name }
                 Text(if (names.isEmpty()) "—" else names.joinToString(", "), style = MaterialTheme.typography.bodyLarge)
             }
             SummaryTile("Tags") {
-                val tIds = itemTags.filter { it.itemId == item.id }.sortedBy { it.position }.map { it.tagId }
-                val names = tIds.mapNotNull { tid -> tags.firstOrNull { it.id == tid }?.title }
+                val names = tagIdsByItem[item.id].orEmpty().mapNotNull { tagById[it]?.title }
                 Text(if (names.isEmpty()) "—" else names.joinToString(", "), style = MaterialTheme.typography.bodyLarge)
             }
             if (item.message.isNotBlank()) {

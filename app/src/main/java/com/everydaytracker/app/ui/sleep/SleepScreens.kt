@@ -53,6 +53,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -60,6 +61,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -137,8 +139,8 @@ private fun TrackingTimer(startMs: Long, compactView: Boolean) {
 @Composable
 fun SleepHomeScreen(nav: NavController) {
     val store = AppStore.get()
-    val sleeps by store.sleeps.collectAsStateWithLifecycle(initialValue = emptyList())
-    val settings by store.settings.collectAsStateWithLifecycle(initialValue = AppSettings())
+    val sleeps by store.sleeps.collectAsStateWithLifecycle()
+    val settings by store.settings.collectAsStateWithLifecycle(initialValue = store.currentSettings)
     val trackingStart by store.sleepStartMs.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -148,12 +150,29 @@ fun SleepHomeScreen(nav: NavController) {
     var justStopped by remember { mutableStateOf(false) }
 
     val tracking = trackingStart > 0
-    val after = afterMsFor(settings.sleepDashboardDuration)
-    val dash = remember(sleeps, settings) {
+    val dashData = remember(sleeps, settings.sleepDashboardDuration, settings.useMedian, settings.ignoreEmptyDays) {
+        val after = afterMsFor(settings.sleepDashboardDuration)
         val periodDays = settings.sleepDashboardDuration.toIntOrNull() ?: -7
-        sleepDashboard(sleeps, after, settings.useMedian, settings.ignoreEmptyDays, if (periodDays < 0) -periodDays else 0)
+        val dash = sleepDashboard(sleeps, after, settings.useMedian, settings.ignoreEmptyDays, if (periodDays < 0) -periodDays else 0)
+        Pair(dash, dash.filtered)
     }
-    val filtered = sleeps.filter { it.stopMs > after }
+    val dash = dashData.first
+    val filtered = dashData.second
+    // Compute awake-for durations once in O(N log N) instead of sorting twice per row in LazyColumn.
+    val awakeMsBySid = remember(sleeps, settings.showAwakeFor) {
+        if (!settings.showAwakeFor || sleeps.isEmpty()) emptyMap()
+        else {
+            val sorted = sleeps.sortedByDescending { it.startMs }
+            val now = System.currentTimeMillis()
+            val map = HashMap<Int, Long>(sorted.size * 2)
+            for (i in sorted.indices) {
+                val cur = sorted[i]
+                val refMs = if (i > 0) sorted[i - 1].startMs else now
+                map[cur.sid] = (refMs - cur.stopMs).coerceAtLeast(0L)
+            }
+            map
+        }
+    }
 
     Scaffold(snackbarHost = { SnackbarHost(snackbar) }) { pad ->
         Box(modifier = Modifier.fillMaxSize().padding(pad)) {
@@ -216,14 +235,10 @@ fun SleepHomeScreen(nav: NavController) {
                     val listState = rememberLazyListState()
                     LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
                         items(filtered, key = { it.sid }) { sleep ->
-                            val idx = sleeps.sortedByDescending { it.startMs }.indexOfFirst { it.sid == sleep.sid }
-                            val newer = sleeps.sortedByDescending { it.startMs }.getOrNull(idx - 1)
                             SleepRow(
                                 sleep = sleep,
                                 settings = settings,
-                                awakeMs = if (settings.showAwakeFor) {
-                                    if (newer != null) (newer.startMs - sleep.stopMs).coerceAtLeast(0) else (System.currentTimeMillis() - sleep.stopMs).coerceAtLeast(0)
-                                } else null,
+                                awakeMs = awakeMsBySid[sleep.sid],
                                 onClick = { nav.navigate("sleep/edit/${sleep.sid}") },
                                 onDelete = {
                                     scope.launch(Dispatchers.IO) {
@@ -348,19 +363,31 @@ fun SleepEditScreen(nav: NavController, sid: Int) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val isAdd = sid == 0
-    var loaded by remember { mutableStateOf(isAdd) }
-    var startLdt by remember {
-        mutableStateOf(if (isAdd) LocalDateTime.now().minusHours(8) else LocalDateTime.now())
+    val initialSleep = remember(sid) {
+        if (isAdd) null else store.sleeps.value.firstOrNull { it.sid == sid }
     }
-    var stopLdt by remember { mutableStateOf(LocalDateTime.now()) }
-    var rating by remember { mutableIntStateOf(0) }
-    var wakesText by remember { mutableStateOf("0") }
-    var comment by remember { mutableStateOf("") }
+    var loaded by remember { mutableStateOf(isAdd || initialSleep != null) }
+    var startLdt by remember {
+        mutableStateOf(
+            when {
+                initialSleep != null -> msToLocalDateTime(initialSleep.startMs)
+                isAdd -> LocalDateTime.now().minusHours(8)
+                else -> LocalDateTime.now()
+            }
+        )
+    }
+    var stopLdt by remember {
+        mutableStateOf(if (initialSleep != null) msToLocalDateTime(initialSleep.stopMs) else LocalDateTime.now())
+    }
+    var rating by remember { mutableIntStateOf(initialSleep?.rating ?: 0) }
+    var wakesText by remember { mutableStateOf(initialSleep?.wakes?.toString() ?: "0") }
+    var comment by remember { mutableStateOf(initialSleep?.comment ?: "") }
     var showDelete by remember { mutableStateOf(false) }
     val invalid = !stopLdt.isAfter(startLdt)
+    var deleting by remember { mutableStateOf(false) }
 
     LaunchedEffect(sid) {
-        if (!isAdd) {
+        if (!isAdd && initialSleep == null) {
             val s = withContext(Dispatchers.IO) { store.db.sleepDao().getById(sid) }
             if (s != null) {
                 startLdt = msToLocalDateTime(s.startMs)
@@ -375,18 +402,35 @@ fun SleepEditScreen(nav: NavController, sid: Int) {
 
     fun toMs(ldt: LocalDateTime): Long = ldt.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
 
-    // Auto-save on every change in edit mode (Plees behaviour); add mode saves via button.
-    LaunchedEffect(startLdt, stopLdt, rating, wakesText, comment, loaded) {
-        if (isAdd || !loaded) return@LaunchedEffect
-        if (invalid) return@LaunchedEffect
-        val entity = SleepEntity(
+    val currentEntity = remember(sid, startLdt, stopLdt, rating, wakesText, comment, invalid, isAdd, loaded, deleting) {
+        if (isAdd || !loaded || invalid || deleting) null
+        else SleepEntity(
             sid = sid,
             startMs = toMs(startLdt), stopMs = toMs(stopLdt),
             rating = rating.coerceIn(0, 5),
             comment = comment,
             wakes = wakesText.toIntOrNull() ?: 0
         )
+    }
+    val latestEntity by rememberUpdatedState(currentEntity)
+    var lastSaved by remember(sid) { mutableStateOf(initialSleep) }
+
+    // Debounced auto-save so typing comments doesn't hammer SQLite on every keystroke.
+    LaunchedEffect(currentEntity) {
+        val entity = currentEntity ?: return@LaunchedEffect
+        if (entity == lastSaved) return@LaunchedEffect
+        delay(250)
         store.upsertSleep(entity)
+        lastSaved = entity
+    }
+    // Flush any pending valid edit immediately if leaving the screen before the debounce completes.
+    DisposableEffect(sid) {
+        onDispose {
+            val pending = latestEntity
+            if (pending != null && pending != lastSaved) {
+                store.scope.launch { store.upsertSleep(pending) }
+            }
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -489,6 +533,7 @@ fun SleepEditScreen(nav: NavController, sid: Int) {
             confirmButton = {
                 Button(onClick = {
                     showDelete = false
+                    deleting = true
                     scope.launch(Dispatchers.IO) {
                         store.deleteSleep(sid)
                         withContext(Dispatchers.Main) { nav.popBackStack() }
@@ -503,8 +548,8 @@ fun SleepEditScreen(nav: NavController, sid: Int) {
 @Composable
 fun SleepStatsScreen(nav: NavController) {
     val store = AppStore.get()
-    val sleeps by store.sleeps.collectAsStateWithLifecycle(initialValue = emptyList())
-    val settings by store.settings.collectAsStateWithLifecycle(initialValue = AppSettings())
+    val sleeps by store.sleeps.collectAsStateWithLifecycle()
+    val settings by store.settings.collectAsStateWithLifecycle(initialValue = store.currentSettings)
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Text("Statistics", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
@@ -533,12 +578,14 @@ fun SleepStatsScreen(nav: NavController) {
 @Composable
 fun SleepGraphsScreen(nav: NavController) {
     val store = AppStore.get()
-    val sleeps by store.sleeps.collectAsStateWithLifecycle(initialValue = emptyList())
-    val settings by store.settings.collectAsStateWithLifecycle(initialValue = AppSettings())
+    val sleeps by store.sleeps.collectAsStateWithLifecycle()
+    val settings by store.settings.collectAsStateWithLifecycle(initialValue = store.currentSettings)
     var chartType by remember { mutableStateOf(SleepGraphType.LENGTH) }
-    val after = afterMsFor(settings.sleepDashboardDuration)
-    val filtered = sleeps.filter { it.stopMs > after }
-    val series = remember(filtered, settings.idealSleepHours) { sleepDaySeries(filtered, settings.idealSleepHours.toDouble()) }
+    val series = remember(sleeps, settings.sleepDashboardDuration, settings.idealSleepHours) {
+        val after = afterMsFor(settings.sleepDashboardDuration)
+        val filtered = sleeps.filter { it.stopMs > after }
+        sleepDaySeries(filtered, settings.idealSleepHours.toDouble())
+    }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
         ScreenTopBar("Graphs", onBack = { nav.popBackStack() })

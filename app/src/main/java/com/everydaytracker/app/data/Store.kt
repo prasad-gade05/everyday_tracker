@@ -3,46 +3,114 @@ package com.everydaytracker.app.data
 import android.content.Context
 import androidx.room.Room
 import androidx.room.withTransaction
+import com.everydaytracker.app.habits.CompletionIndex
+import com.everydaytracker.app.habits.ParsedHabit
+import com.everydaytracker.app.habits.buildCompletionIndex
+import com.everydaytracker.app.habits.parseHabits
 import com.everydaytracker.app.habits.toDateStr
+import com.everydaytracker.app.mood.SleepQuality
+import com.everydaytracker.app.mood.sleepQualityByDate as computeSleepQualityByDate
 import com.everydaytracker.app.reminders.ReminderScheduler
 import com.everydaytracker.app.settings.AppSettings
 import com.everydaytracker.app.settings.SettingsRepository
 import com.everydaytracker.app.settings.SleepSessionStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import java.time.LocalDate
 
 /**
- * Single local store for the whole app. Screens collect its Room flows directly;
- * all writes go through here so reminder rescheduling stays consistent.
+ * Single local store for the whole app. Room flows are cached as hot eager StateFlows
+ * so switching tabs/panels renders immediately from memory with no SQLite re-queries.
  */
 class AppStore private constructor(context: Context) {
     val appContext: Context = context.applicationContext
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     val db: AppDatabase = Room.databaseBuilder(appContext, AppDatabase::class.java, "everyday.db")
         .addMigrations()
         .build()
 
     val settingsRepo = SettingsRepository(appContext)
-    val settings: Flow<AppSettings> = settingsRepo.settings
+    /** Null until DataStore finishes its initial disk read (avoids flashing onboarding). */
+    val settingsState: StateFlow<AppSettings?> = settingsRepo.settings
+        .stateIn(scope, SharingStarted.Eagerly, null)
+    val settings: Flow<AppSettings> = settingsState.filterNotNull()
+    val currentSettings: AppSettings get() = settingsState.value ?: AppSettings()
+
     val sleepSession = SleepSessionStore(appContext)
 
     private val _sleepStartMs = MutableStateFlow(sleepSession.getStartMs())
     /** Non-zero while a sleep is being tracked (Plees in-progress state). */
     val sleepStartMs: StateFlow<Long> = _sleepStartMs.asStateFlow()
 
-    val habits: Flow<List<HabitEntity>> = db.habitDao().observeAll()
-    val completions: Flow<List<CompletionEntity>> = db.completionDao().observeAll()
-    val goals: Flow<List<GoalEntity>> = db.goalDao().observeAll()
-    val goalLinks: Flow<List<GoalHabitEntity>> = db.goalDao().observeLinks()
-    val moodItems: Flow<List<MoodItemEntity>> = db.moodDao().observeItems()
-    val moodItemTags: Flow<List<MoodItemTagEntity>> = db.moodDao().observeItemTags()
-    val moodItemPeople: Flow<List<MoodItemPersonEntity>> = db.moodDao().observeItemPeople()
-    val tags: Flow<List<TagEntity>> = db.moodDao().observeTags()
-    val tagCategories: Flow<List<TagCategoryEntity>> = db.moodDao().observeCategories()
-    val people: Flow<List<PersonEntity>> = db.moodDao().observePeople()
-    val sleeps: Flow<List<SleepEntity>> = db.sleepDao().observeAllDesc()
+    val habits: StateFlow<List<HabitEntity>> = db.habitDao().observeAll()
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+    val completions: StateFlow<List<CompletionEntity>> = db.completionDao().observeAll()
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+    val goals: StateFlow<List<GoalEntity>> = db.goalDao().observeAll()
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+    val goalLinks: StateFlow<List<GoalHabitEntity>> = db.goalDao().observeLinks()
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+    val moodItems: StateFlow<List<MoodItemEntity>> = db.moodDao().observeItems()
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+    val moodItemTags: StateFlow<List<MoodItemTagEntity>> = db.moodDao().observeItemTags()
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+    val moodItemPeople: StateFlow<List<MoodItemPersonEntity>> = db.moodDao().observeItemPeople()
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+    val tags: StateFlow<List<TagEntity>> = db.moodDao().observeTags()
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+    val tagCategories: StateFlow<List<TagCategoryEntity>> = db.moodDao().observeCategories()
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+    val people: StateFlow<List<PersonEntity>> = db.moodDao().observePeople()
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+    val sleeps: StateFlow<List<SleepEntity>> = db.sleepDao().observeAllDesc()
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    // Shared precomputed indices updated off the main thread whenever source tables change.
+    val parsedHabits: StateFlow<List<ParsedHabit>> = habits
+        .map { parseHabits(it) }
+        .flowOn(Dispatchers.Default)
+        .stateIn(scope, SharingStarted.Eagerly, emptyList())
+
+    val completionIndex: StateFlow<CompletionIndex> = completions
+        .map { buildCompletionIndex(it) }
+        .flowOn(Dispatchers.Default)
+        .stateIn(scope, SharingStarted.Eagerly, CompletionIndex(emptyMap(), emptySet()))
+
+    val sleepQualityByDate: StateFlow<Map<String, SleepQuality>> = sleeps
+        .map { computeSleepQualityByDate(it) }
+        .flowOn(Dispatchers.Default)
+        .stateIn(scope, SharingStarted.Eagerly, emptyMap())
+
+    val moodTagIdsByItem: StateFlow<Map<String, List<String>>> = moodItemTags
+        .map { rows -> rows.groupBy({ it.itemId }) { it.tagId } }
+        .flowOn(Dispatchers.Default)
+        .stateIn(scope, SharingStarted.Eagerly, emptyMap())
+
+    val moodPersonIdsByItem: StateFlow<Map<String, List<String>>> = moodItemPeople
+        .map { rows -> rows.groupBy({ it.itemId }) { it.personId } }
+        .flowOn(Dispatchers.Default)
+        .stateIn(scope, SharingStarted.Eagerly, emptyMap())
+
+    val tagById: StateFlow<Map<String, TagEntity>> = tags
+        .map { list -> list.associateBy { it.id } }
+        .flowOn(Dispatchers.Default)
+        .stateIn(scope, SharingStarted.Eagerly, emptyMap())
+
+    val personById: StateFlow<Map<String, PersonEntity>> = people
+        .map { list -> list.associateBy { it.id } }
+        .flowOn(Dispatchers.Default)
+        .stateIn(scope, SharingStarted.Eagerly, emptyMap())
 
     suspend fun seedDefaultsIfEmpty() {
         val mood = db.moodDao()

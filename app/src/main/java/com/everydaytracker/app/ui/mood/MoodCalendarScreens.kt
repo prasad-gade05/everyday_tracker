@@ -20,9 +20,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BarChart
@@ -51,7 +51,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,19 +72,18 @@ import com.everydaytracker.app.habits.fmtLocal
 import com.everydaytracker.app.habits.parseLocalDateOrNull
 import com.everydaytracker.app.habits.toDateStr
 import com.everydaytracker.app.habits.todayLocal
+import com.everydaytracker.app.mood.EMOTION_BY_KEY
+import com.everydaytracker.app.mood.MenstruationFlow
 import com.everydaytracker.app.mood.MoodFilter
 import com.everydaytracker.app.mood.MoodRating
-import com.everydaytracker.app.mood.SleepQuality
 import com.everydaytracker.app.mood.deriveSleepQuality
+import com.everydaytracker.app.mood.emotionKeys
 import com.everydaytracker.app.mood.fmtDateTime
 import com.everydaytracker.app.mood.groupByDay
 import com.everydaytracker.app.mood.itemMatchesFilter
-import com.everydaytracker.app.mood.emotionKeys
 import com.everydaytracker.app.mood.localDate
 import com.everydaytracker.app.mood.timeOfDayLabel
-import com.everydaytracker.app.settings.AppSettings
 import com.everydaytracker.app.ui.common.ChipRowOption
-import com.everydaytracker.app.ui.common.ColorDot
 import com.everydaytracker.app.ui.common.ConfirmDialog
 import com.everydaytracker.app.ui.common.EmptyState
 import com.everydaytracker.app.ui.common.ScreenTopBar
@@ -96,18 +94,19 @@ import java.time.DayOfWeek
 import java.time.YearMonth
 import java.time.temporal.WeekFields
 import java.util.Locale
-import kotlin.math.roundToInt
 
 @Composable
 fun MoodCalendarScreen(nav: NavController) {
     val store = AppStore.get()
-    val items by store.moodItems.collectAsStateWithLifecycle(initialValue = emptyList())
-    val itemTags by store.moodItemTags.collectAsStateWithLifecycle(initialValue = emptyList())
-    val itemPeople by store.moodItemPeople.collectAsStateWithLifecycle(initialValue = emptyList())
-    val tags by store.tags.collectAsStateWithLifecycle(initialValue = emptyList())
-    val people by store.people.collectAsStateWithLifecycle(initialValue = emptyList())
-    val sleeps by store.sleeps.collectAsStateWithLifecycle(initialValue = emptyList())
-    val settings by store.settings.collectAsStateWithLifecycle(initialValue = AppSettings())
+    val items by store.moodItems.collectAsStateWithLifecycle()
+    val tagIdsByItem by store.moodTagIdsByItem.collectAsStateWithLifecycle()
+    val personIdsByItem by store.moodPersonIdsByItem.collectAsStateWithLifecycle()
+    val tags by store.tags.collectAsStateWithLifecycle()
+    val people by store.people.collectAsStateWithLifecycle()
+    val tagById by store.tagById.collectAsStateWithLifecycle()
+    val personById by store.personById.collectAsStateWithLifecycle()
+    val sleepByDate by store.sleepQualityByDate.collectAsStateWithLifecycle()
+    val settings by store.settings.collectAsStateWithLifecycle(initialValue = store.currentSettings)
     val scope = rememberCoroutineScope()
 
     val today = todayLocal()
@@ -115,19 +114,37 @@ fun MoodCalendarScreen(nav: NavController) {
     var filter by remember { mutableStateOf(MoodFilter()) }
     var showFilters by remember { mutableStateOf(false) }
 
-    val tagIdsByItem = remember(itemTags) { itemTags.groupBy({ it.itemId }) { it.tagId } }
-    val personIdsByItem = remember(itemPeople) { itemPeople.groupBy({ it.itemId }) { it.personId } }
-    val sleepByDate = remember(sleeps) { com.everydaytracker.app.mood.sleepQualityByDate(sleeps) }
-    val days = remember(items, sleepByDate) { groupByDay(items, sleepByDate) }
-    val dayByDate = remember(days) { days.associateBy { it.date.toDateStr() } }
-    val tagById = remember(tags) { tags.associateBy { it.id } }
+    val dayByDate = remember(items, sleepByDate) {
+        groupByDay(items, sleepByDate).associateBy { it.date.toDateStr() }
+    }
+    val matchingIds = remember(items, tagIdsByItem, personIdsByItem, filter) {
+        if (!filter.isActive) null
+        else {
+            val out = HashSet<String>()
+            for (item in items) {
+                val ok = itemMatchesFilter(
+                    item,
+                    tagIdsByItem[item.id]?.toSet() ?: emptySet(),
+                    personIdsByItem[item.id]?.toSet() ?: emptySet(),
+                    filter
+                )
+                if (ok) out.add(item.id)
+            }
+            out
+        }
+    }
 
-    fun matches(item: MoodItemEntity): Boolean = itemMatchesFilter(
-        item,
-        tagIdsByItem[item.id]?.toSet() ?: emptySet(),
-        personIdsByItem[item.id]?.toSet() ?: emptySet(),
-        filter
-    )
+    val timelineSections = remember(items, matchingIds, settings.calendarLayout) {
+        if (settings.calendarLayout != "timeline") emptyList()
+        else {
+            val filtered = if (matchingIds == null) items else items.filter { matchingIds.contains(it.id) }
+            filtered.sortedByDescending { it.dateTimeMs }
+                .groupBy { parseLocalDateOrNull(it.date)?.let { d -> YearMonth.from(d) } }
+                .entries
+                .sortedByDescending { it.key }
+                .map { (ym, list) -> ym to list }
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -153,21 +170,16 @@ fun MoodCalendarScreen(nav: NavController) {
             }
 
             if (settings.calendarLayout == "timeline") {
-                val filteredItems = items.filter { matches(it) }.sortedByDescending { it.dateTimeMs }
-                val grouped = filteredItems.groupBy { it.date }
-                val months = grouped.entries.groupBy { parseLocalDateOrNull(it.key)?.let { d -> YearMonth.from(d) } }
-                    .entries.sortedByDescending { it.key }
-                if (filteredItems.isEmpty()) {
+                if (timelineSections.isEmpty()) {
                     EmptyState(if (filter.isActive) "No entries match these filters." else "No mood entries yet.\nTap + to log how your day was.")
                 } else {
                     LazyColumn(modifier = Modifier.fillMaxSize()) {
-                        months.forEach { (ym, dayEntries) ->
+                        timelineSections.forEach { (ym, monthItems) ->
                             item(key = "m-$ym") {
                                 Text(ym?.let { fmtLocal(it.atDay(1), "MMMM yyyy") } ?: "", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(vertical = 10.dp))
                             }
-                            val flat = dayEntries.flatMap { it.value }.sortedByDescending { it.dateTimeMs }
-                            items(flat, key = { it.id }) { item ->
-                                TimelineEntryCard(item, tagById, people.associateBy { it.id }, tagIdsByItem[item.id].orEmpty(), personIdsByItem[item.id].orEmpty(), settings.moodScale) {
+                            items(monthItems, key = { it.id }) { item ->
+                                TimelineEntryCard(item, tagById, personById, tagIdsByItem[item.id].orEmpty(), personIdsByItem[item.id].orEmpty(), settings.moodScale) {
                                     nav.navigate("mood/day/${item.date}")
                                 }
                             }
@@ -176,33 +188,35 @@ fun MoodCalendarScreen(nav: NavController) {
                     }
                 }
             } else {
+                val firstDow: DayOfWeek = remember { WeekFields.of(Locale.getDefault()).firstDayOfWeek }
+                val orderedDows = remember(firstDow) { (0..6).map { firstDow.plus(it.toLong()) } }
+                val first = remember(viewedMonth) { viewedMonth.atDay(1) }
+                val startCell = remember(first, firstDow) {
+                    val offset = (first.dayOfWeek.value - firstDow.value + 7) % 7
+                    first.minusDays(offset.toLong())
+                }
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     IconButton(onClick = { viewedMonth = viewedMonth.minusMonths(1) }) { Icon(Icons.Filled.ChevronLeft, "Previous month") }
-                    Text(fmtLocal(viewedMonth.atDay(1), "MMMM yyyy"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    Text(fmtLocal(first, "MMMM yyyy"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                     IconButton(onClick = { viewedMonth = viewedMonth.plusMonths(1) }) { Icon(Icons.Filled.ChevronRight, "Next month") }
                     TextButton(onClick = { viewedMonth = YearMonth.from(today) }) { Text("Today") }
                 }
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
                     item {
-                        val firstDow: DayOfWeek = WeekFields.of(Locale.getDefault()).firstDayOfWeek
-                        val orderedDows = (0..6).map { firstDow.plus(it.toLong()) }
                         Row(modifier = Modifier.fillMaxWidth()) {
                             orderedDows.forEach { dow ->
                                 Text(dow.name.take(3).lowercase().replaceFirstChar { it.uppercase() }, modifier = Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
-                        val first = viewedMonth.atDay(1)
-                        val offset = (first.dayOfWeek.value - firstDow.value + 7) % 7
-                        val startCell = first.minusDays(offset.toLong())
-                        val weeks = 6
-                        for (w in 0 until weeks) {
+                        for (w in 0 until 6) {
                             Row(modifier = Modifier.fillMaxWidth()) {
                                 for (col in 0 until 7) {
                                     val date = startCell.plusDays((w * 7 + col).toLong())
+                                    val dateStr = date.toDateStr()
                                     val inMonth = YearMonth.from(date) == viewedMonth
                                     val isFuture = date.isAfter(today)
-                                    val day = dayByDate[date.toDateStr()]
-                                    val hasMatching = day?.items?.any { matches(it) } == true
+                                    val day = dayByDate[dateStr]
+                                    val hasMatching = if (matchingIds == null) true else day?.items?.any { matchingIds.contains(it.id) } == true
                                     val dimmed = filter.isActive && day != null && !hasMatching
                                     val avgRating = day?.avgRating
                                     val cellColor = avgRating?.let { MoodColors.colorFor(settings.moodScale, it) }
@@ -216,7 +230,7 @@ fun MoodCalendarScreen(nav: NavController) {
                                                 else Modifier
                                             )
                                             .alpha(if (isFuture) 0.35f else if (!inMonth) 0.45f else if (dimmed) 0.25f else 1f)
-                                            .clickable(enabled = !isFuture) { nav.navigate("mood/day/${date.toDateStr()}") },
+                                            .clickable(enabled = !isFuture) { nav.navigate("mood/day/$dateStr") },
                                         contentAlignment = Alignment.TopStart
                                     ) {
                                         if (date == today) {
@@ -257,8 +271,8 @@ fun MoodCalendarScreen(nav: NavController) {
     if (showFilters) {
         MoodFiltersSheet(
             filter = filter,
-            tags = tags.filter { !it.isArchived },
-            people = people.filter { !it.isArchived },
+            tags = remember(tags) { tags.filter { !it.isArchived } },
+            people = remember(people) { people.filter { !it.isArchived } },
             onDismiss = { showFilters = false },
             onApply = { filter = it; showFilters = false }
         )
@@ -289,13 +303,14 @@ private fun MoodFiltersSheet(
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 MoodRating.entries.forEach { r ->
                     val sel = ratings.contains(r.numeric)
+                    val color = MoodColors.colorFor("rdylgn", r)
                     Box(
                         modifier = Modifier.clip(RoundedCornerShape(50))
-                            .background(if (sel) MoodColors.colorFor("rdylgn", r) else MaterialTheme.colorScheme.surfaceContainerHigh)
+                            .background(if (sel) color else MaterialTheme.colorScheme.surfaceContainerHigh)
                             .clickable { ratings = if (sel) ratings - r.numeric else ratings + r.numeric }
                             .padding(horizontal = 12.dp, vertical = 8.dp)
                     ) {
-                        Text(r.label, style = MaterialTheme.typography.labelLarge, color = if (sel) MoodColors.onColor(MoodColors.colorFor("rdylgn", r)) else MaterialTheme.colorScheme.onSurface)
+                        Text(r.label, style = MaterialTheme.typography.labelLarge, color = if (sel) MoodColors.onColor(color) else MaterialTheme.colorScheme.onSurface)
                     }
                 }
             }
@@ -338,13 +353,13 @@ fun TimelineEntryCard(
 ) {
     val rating = MoodRating.fromKey(item.rating)
     val color = MoodColors.colorFor(scale, rating)
+    val emotions = remember(item.emotions) { item.emotionKeys() }
     Card(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).clickable(onClick = onClick), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
         Row(modifier = Modifier.padding(12.dp)) {
             Box(modifier = Modifier.size(width = 4.dp, height = 44.dp).clip(RoundedCornerShape(2.dp)).background(color))
-            Spacer(Modifier.height(0.dp))
             Column(modifier = Modifier.weight(1f).padding(start = 10.dp)) {
                 Text("${item.localDate().let { fmtLocal(it, "EEE, MMM d") }} • ${timeOfDayLabel(item.dateTimeMs)} • ${rating.label}", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                if (item.emotionKeys().isNotEmpty()) Text(item.emotionKeys().joinToString(", ") { com.everydaytracker.app.mood.EMOTION_BY_KEY[it]?.label ?: it }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (emotions.isNotEmpty()) Text(emotions.joinToString(", ") { EMOTION_BY_KEY[it]?.label ?: it }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     tagIds.forEach { tid ->
                         tagById[tid]?.let { t ->
@@ -369,23 +384,19 @@ fun TimelineEntryCard(
 @Composable
 fun MoodDayScreen(nav: NavController, dateStr: String) {
     val store = AppStore.get()
-    val items by store.moodItems.collectAsStateWithLifecycle(initialValue = emptyList())
-    val itemTags by store.moodItemTags.collectAsStateWithLifecycle(initialValue = emptyList())
-    val itemPeople by store.moodItemPeople.collectAsStateWithLifecycle(initialValue = emptyList())
-    val tags by store.tags.collectAsStateWithLifecycle(initialValue = emptyList())
-    val people by store.people.collectAsStateWithLifecycle(initialValue = emptyList())
-    val sleeps by store.sleeps.collectAsStateWithLifecycle(initialValue = emptyList())
-    val settings by store.settings.collectAsStateWithLifecycle(initialValue = AppSettings())
+    val items by store.moodItems.collectAsStateWithLifecycle()
+    val tagIdsByItem by store.moodTagIdsByItem.collectAsStateWithLifecycle()
+    val personIdsByItem by store.moodPersonIdsByItem.collectAsStateWithLifecycle()
+    val tagById by store.tagById.collectAsStateWithLifecycle()
+    val personById by store.personById.collectAsStateWithLifecycle()
+    val sleeps by store.sleeps.collectAsStateWithLifecycle()
+    val settings by store.settings.collectAsStateWithLifecycle(initialValue = store.currentSettings)
     val scope = rememberCoroutineScope()
     var pendingDelete by remember { mutableStateOf<MoodItemEntity?>(null) }
     var expandedNotes by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    val date = parseLocalDateOrNull(dateStr) ?: todayLocal()
-    val dayItems = items.filter { it.date == dateStr }.sortedBy { it.dateTimeMs }
-    val tagIdsByItem = remember(itemTags) { itemTags.groupBy({ it.itemId }) { it.tagId } }
-    val personIdsByItem = remember(itemPeople) { itemPeople.groupBy({ it.itemId }) { it.personId } }
-    val tagById = remember(tags) { tags.associateBy { it.id } }
-    val personById = remember(people) { people.associateBy { it.id } }
+    val date = remember(dateStr) { parseLocalDateOrNull(dateStr) ?: todayLocal() }
+    val dayItems = remember(items, dateStr) { items.filter { it.date == dateStr }.sortedBy { it.dateTimeMs } }
     val derivedSleep = remember(sleeps, date) { deriveSleepQuality(date, sleeps) }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -402,11 +413,12 @@ fun MoodDayScreen(nav: NavController, dateStr: String) {
                 EmptyState("Nothing logged this day yet.", "Add a check-in") { nav.navigate("mood/log?date=$dateStr") }
             } else {
                 LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    items(dayItems.size) { index ->
+                    items(dayItems.size, key = { dayItems[it].id }) { index ->
                         val item = dayItems[index]
                         var menuOpen by remember(item.id) { mutableStateOf(false) }
                         val rating = MoodRating.fromKey(item.rating)
                         val color = MoodColors.colorFor(settings.moodScale, rating)
+                        val emotions = remember(item.emotions) { item.emotionKeys() }
                         Card(modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                             Row(modifier = Modifier.padding(12.dp)) {
                                 Box(modifier = Modifier.size(width = 4.dp, height = 56.dp).clip(RoundedCornerShape(2.dp)).background(color))
@@ -432,15 +444,15 @@ fun MoodDayScreen(nav: NavController, dateStr: String) {
                                         Text("Sleep quality (from tracker): ${derivedSleep.quality.label}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                     item.menstruation?.let { flow ->
-                                        com.everydaytracker.app.mood.MenstruationFlow.fromKey(flow)?.let {
+                                        MenstruationFlow.fromKey(flow)?.let {
                                             Text("Menstruation: ${it.label}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
                                     }
-                                    if (item.emotionKeys().isNotEmpty()) {
+                                    if (emotions.isNotEmpty()) {
                                         Row(modifier = Modifier.horizontalScroll(rememberScrollState()).padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            item.emotionKeys().forEach { key ->
+                                            emotions.forEach { key ->
                                                 Text(
-                                                    com.everydaytracker.app.mood.EMOTION_BY_KEY[key]?.label ?: key,
+                                                    EMOTION_BY_KEY[key]?.label ?: key,
                                                     style = MaterialTheme.typography.labelMedium,
                                                     modifier = Modifier.clip(RoundedCornerShape(50)).background(MaterialTheme.colorScheme.surfaceContainerHighest).padding(horizontal = 10.dp, vertical = 5.dp)
                                                 )
@@ -491,9 +503,8 @@ fun MoodDayScreen(nav: NavController, dateStr: String) {
                                             }) { Text(if (expanded) "Less" else "More") }
                                         }
                                     }
-                                    // Add-pills for empty enabled steps
                                     Row(modifier = Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        if (settings.enabledSteps.contains("emotions") && item.emotionKeys().isEmpty()) {
+                                        if (settings.enabledSteps.contains("emotions") && emotions.isEmpty()) {
                                             AddPill("＋ Emotions") { nav.navigate("mood/log?itemId=${item.id}&step=emotions") }
                                         }
                                         if (settings.enabledSteps.contains("people") && pIds.isEmpty()) {

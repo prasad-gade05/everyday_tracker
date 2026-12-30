@@ -1,7 +1,8 @@
 package com.everydaytracker.app.ui.mood
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -35,16 +37,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavController
 import com.everydaytracker.app.data.AppStore
 import com.everydaytracker.app.habits.fmtLocal
-import com.everydaytracker.app.habits.parseLocalDateOrNull
 import com.everydaytracker.app.habits.toDateStr
 import com.everydaytracker.app.habits.todayLocal
 import com.everydaytracker.app.mood.EMOTION_BY_KEY
@@ -58,9 +63,8 @@ import com.everydaytracker.app.mood.highlightsUnlocked
 import com.everydaytracker.app.mood.longestMoodStreak
 import com.everydaytracker.app.mood.monthReport
 import com.everydaytracker.app.mood.moodPatternDeltas
+import com.everydaytracker.app.mood.moodVsSleep
 import com.everydaytracker.app.mood.personPatternDeltas
-import com.everydaytracker.app.mood.sleepQualityByDate
-import com.everydaytracker.app.settings.AppSettings
 import com.everydaytracker.app.ui.common.ChartPoint
 import com.everydaytracker.app.ui.common.LineChart
 import com.everydaytracker.app.ui.common.ProgressBarRow
@@ -88,18 +92,20 @@ private fun StatsCard(title: String, highlighted: Boolean = false, content: @Com
 @Composable
 fun MoodStatsScreen(nav: NavController) {
     val store = AppStore.get()
-    val items by store.moodItems.collectAsStateWithLifecycle(initialValue = emptyList())
-    val sleeps by store.sleeps.collectAsStateWithLifecycle(initialValue = emptyList())
+    val items by store.moodItems.collectAsStateWithLifecycle()
+    val today = todayLocal()
+    val curStreak = remember(items, today) { currentMoodStreak(items, today) }
+    val longStreak = remember(items) { longestMoodStreak(items) }
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
         ScreenTopBar("Statistics", onBack = { nav.popBackStack() })
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-            StatCard("Current streak", "${currentMoodStreak(items)}d", "days in a row ending today", Modifier.weight(1f))
-            StatCard("Longest streak", "${longestMoodStreak(items)}d", "best run ever", Modifier.weight(1f))
+            StatCard("Current streak", "${curStreak}d", "days in a row ending today", Modifier.weight(1f))
+            StatCard("Longest streak", "${longStreak}d", "best run ever", Modifier.weight(1f))
         }
         Spacer(Modifier.height(12.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             OutlinedButton(onClick = { nav.navigate("mood/stats/month/${YearMonth.now()}") }, modifier = Modifier.weight(1f)) { Text("Month") }
-            OutlinedButton(onClick = { nav.navigate("mood/stats/year/${LocalDate.now().year}") }, modifier = Modifier.weight(1f)) { Text("Year") }
+            OutlinedButton(onClick = { nav.navigate("mood/stats/year/${today.year}") }, modifier = Modifier.weight(1f)) { Text("Year") }
             OutlinedButton(onClick = { nav.navigate("mood/recaps") }, modifier = Modifier.weight(1f)) { Text("Recaps") }
         }
         Spacer(Modifier.height(10.dp))
@@ -119,22 +125,30 @@ fun MoodHighlightsAllScreen(nav: NavController) {
     }
 }
 
+private data class RefPeakStats(
+    val counts: Map<String, Int>,
+    val peaks: List<Triple<String, Double, Int>>
+)
+
 @Composable
 private fun HighlightsContent(highlightsOnly: Boolean) {
     val store = AppStore.get()
-    val items by store.moodItems.collectAsStateWithLifecycle(initialValue = emptyList())
-    val itemTags by store.moodItemTags.collectAsStateWithLifecycle(initialValue = emptyList())
-    val itemPeople by store.moodItemPeople.collectAsStateWithLifecycle(initialValue = emptyList())
-    val tags by store.tags.collectAsStateWithLifecycle(initialValue = emptyList())
-    val people by store.people.collectAsStateWithLifecycle(initialValue = emptyList())
-    val sleeps by store.sleeps.collectAsStateWithLifecycle(initialValue = emptyList())
-    val settings by store.settings.collectAsStateWithLifecycle(initialValue = AppSettings())
+    val items by store.moodItems.collectAsStateWithLifecycle()
+    val tagIdsByItem by store.moodTagIdsByItem.collectAsStateWithLifecycle()
+    val personIdsByItem by store.moodPersonIdsByItem.collectAsStateWithLifecycle()
+    val tagById by store.tagById.collectAsStateWithLifecycle()
+    val personById by store.personById.collectAsStateWithLifecycle()
+    val sleeps by store.sleeps.collectAsStateWithLifecycle()
+    val sleepByDate by store.sleepQualityByDate.collectAsStateWithLifecycle()
+    val settings by store.settings.collectAsStateWithLifecycle(initialValue = store.currentSettings)
     val today = todayLocal()
 
     val unlocked = remember(items) { highlightsUnlocked(items) }
     if (!unlocked) {
-        val from = System.currentTimeMillis() - 14L * 24 * 3600 * 1000
-        val inWindow = items.count { it.dateTimeMs >= from }
+        val inWindow = remember(items) {
+            val from = System.currentTimeMillis() - 14L * 24 * 3600 * 1000
+            items.count { it.dateTimeMs >= from }
+        }
         StatsCard("Highlights are locked") {
             Text(
                 "Log ${7 - inWindow} more ${if (7 - inWindow == 1) "entry" else "entries"} in the last 14 days to unlock your mood highlights.",
@@ -144,28 +158,84 @@ private fun HighlightsContent(highlightsOnly: Boolean) {
         return
     }
 
-    val tagIdsByItem = remember(itemTags) { itemTags.groupBy({ it.itemId }) { it.tagId } }
-    val personIdsByItem = remember(itemPeople) { itemPeople.groupBy({ it.itemId }) { it.personId } }
-
-    // Mood chart (14d)
-    StatsCard("Mood — last 14 days") {
-        val points = dailyMoodSeries(items, 14, today).map { (d, v) -> ChartPoint(fmtLocal(d, "MMM d"), v) }
-        LineChart(points, yMin = 0.0, yMax = 6.0, yFormat = { MoodRating.fromNumeric(it.roundToInt()).numeric.toString() })
+    val moodPoints = remember(items, today) {
+        dailyMoodSeries(items, 14, today).map { (d, v) -> ChartPoint(fmtLocal(d, "MMM d"), v) }
     }
-    // Sleep chart from tracker
-    val sleepByDate = remember(sleeps) { sleepQualityByDate(sleeps) }
+    val sleepPoints = remember(sleepByDate, today) {
+        if (sleepByDate.isEmpty()) emptyList()
+        else (0 until 14).map { i ->
+            val d = today.minusDays((13 - i).toLong())
+            ChartPoint(fmtLocal(d, "MMM d"), sleepByDate[d.toDateStr()]?.numeric?.toDouble())
+        }
+    }
+    val emotionCounts = remember(items) { emotionCounts(items) }
+    val moodDist = remember(items) {
+        val countsArr = IntArray(7)
+        var sum = 0
+        for (it in items) {
+            val n = MoodRating.fromKey(it.rating).numeric
+            countsArr[n]++
+            sum += n
+        }
+        val avg = if (items.isEmpty()) 0.0 else sum.toDouble() / items.size
+        val topCount = countsArr.maxOrNull() ?: 0
+        Triple(avg, countsArr, items.isNotEmpty() && topCount.toFloat() / items.size > 0.6f)
+    }
+    val daysInfo = remember(items, sleepByDate) {
+        val days = groupByDay(items, sleepByDate)
+        val pos = days.filter { it.ratingAvg != null && it.ratingAvg >= 4.0 }
+        val neg = days.filter { it.ratingAvg != null && it.ratingAvg < 3.0 }
+        Pair(pos, neg)
+    }
+    // Single-pass O(I + IT) tag stats & peaks (replaces O(T * I * IT)).
+    val tagStats = remember(items, tagIdsByItem, moodDist.first) {
+        val overallAvg = moodDist.first
+        val counts = HashMap<String, Int>()
+        val sums = HashMap<String, Int>()
+        for (item in items) {
+            val tids = tagIdsByItem[item.id] ?: continue
+            val n = MoodRating.fromKey(item.rating).numeric
+            for (tid in tids) {
+                counts[tid] = (counts[tid] ?: 0) + 1
+                sums[tid] = (sums[tid] ?: 0) + n
+            }
+        }
+        val peaks = counts.entries.map { (tid, c) ->
+            val avg = (sums[tid] ?: 0).toDouble() / c
+            Triple(tid, avg - overallAvg, c)
+        }.sortedByDescending { abs(it.second) }.take(5)
+        RefPeakStats(counts, peaks)
+    }
+    // Single-pass O(I + IP) person stats & peaks (replaces O(P * I * IP)).
+    val personStats = remember(items, personIdsByItem, moodDist.first) {
+        val overallAvg = moodDist.first
+        val counts = HashMap<String, Int>()
+        val sums = HashMap<String, Int>()
+        for (item in items) {
+            val pids = personIdsByItem[item.id] ?: continue
+            val n = MoodRating.fromKey(item.rating).numeric
+            for (pid in pids) {
+                counts[pid] = (counts[pid] ?: 0) + 1
+                sums[pid] = (sums[pid] ?: 0) + n
+            }
+        }
+        val peaks = counts.entries.mapNotNull { (pid, c) ->
+            val delta = (sums[pid] ?: 0).toDouble() / c - overallAvg
+            if (abs(delta) >= 0.5) Triple(pid, delta, c) else null
+        }.sortedByDescending { abs(it.second) }.take(5)
+        RefPeakStats(counts, peaks)
+    }
+    val (longAvg, shortAvg) = remember(items, sleeps) { moodVsSleep(items, sleeps) }
+
+    StatsCard("Mood — last 14 days") {
+        LineChart(moodPoints, yMin = 0.0, yMax = 6.0, yFormat = { MoodRating.fromNumeric(it.roundToInt()).numeric.toString() })
+    }
     if (sleepByDate.isNotEmpty()) {
         StatsCard("Sleep quality — last 14 days (from tracker)") {
-            val points = (0 until 14).map { i ->
-                val d = today.minusDays((13 - i).toLong())
-                ChartPoint(fmtLocal(d, "MMM d"), sleepByDate[d.toDateStr()]?.numeric?.toDouble())
-            }
-            LineChart(points, yMin = 0.0, yMax = 4.0, yFormat = { it.roundToInt().toString() })
+            LineChart(sleepPoints, yMin = 0.0, yMax = 4.0, yFormat = { it.roundToInt().toString() })
             Text("0 = very bad … 4 = very good, derived from your tracked sleep.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
-    // Emotions distribution
-    val emotionCounts = remember(items) { emotionCounts(items) }
     if (emotionCounts.size > 3 || !highlightsOnly) {
         StatsCard("Emotions") {
             if (emotionCounts.isEmpty()) Text("No emotions logged yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -177,15 +247,11 @@ private fun HighlightsContent(highlightsOnly: Boolean) {
             }
         }
     }
-    // Mood average
-    StatsCard("Average mood", highlighted = items.isNotEmpty() && run {
-        val counts = MoodRating.entries.map { r -> items.count { MoodRating.fromKey(it.rating) == r } }
-        val topShare = counts.maxOrNull()?.let { it.toFloat() / items.size } ?: 0f
-        topShare > 0.6f
-    }) {
+    StatsCard("Average mood", highlighted = moodDist.third) {
         if (items.isEmpty()) Text("No entries yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
         else {
-            val avg = items.map { MoodRating.fromKey(it.rating).numeric }.average()
+            val avg = moodDist.first
+            val countsArr = moodDist.second
             val avgRating = MoodRating.fromNumeric(avg.roundToInt())
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(modifier = Modifier.size(18.dp).clip(RoundedCornerShape(5.dp)).background(MoodColors.colorFor(settings.moodScale, avgRating)))
@@ -193,15 +259,13 @@ private fun HighlightsContent(highlightsOnly: Boolean) {
             }
             Spacer(Modifier.height(8.dp))
             MoodRating.entries.forEach { r ->
-                val c = items.count { MoodRating.fromKey(it.rating) == r }
+                val c = countsArr[r.numeric]
                 if (c > 0) ProgressBarRow(r.label, (c * 100f / items.size).roundToInt(), "$c (${(c * 100f / items.size).roundToInt()}%)", MoodColors.colorFor(settings.moodScale, r))
             }
         }
     }
-    // Mood peaks
-    val days = remember(items) { groupByDay(items, sleepByDate) }
-    val posDays = days.filter { it.ratingAvg != null && it.ratingAvg >= 4.0 }
-    val negDays = days.filter { it.ratingAvg != null && it.ratingAvg < 3.0 }
+    val posDays = daysInfo.first
+    val negDays = daysInfo.second
     StatsCard("Mood peaks", highlighted = posDays.size >= 2 || negDays.size >= 2) {
         Text("Good days (avg Good or better): ${posDays.size}", style = MaterialTheme.typography.bodyLarge)
         if (posDays.isNotEmpty()) Text(posDays.takeLast(5).joinToString(", ") { fmtLocal(it.date, "MMM d") }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -209,63 +273,40 @@ private fun HighlightsContent(highlightsOnly: Boolean) {
         Text("Hard days (avg below Neutral): ${negDays.size}", style = MaterialTheme.typography.bodyLarge)
         if (negDays.isNotEmpty()) Text(negDays.takeLast(5).joinToString(", ") { fmtLocal(it.date, "MMM d") }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
-    // Tags distribution + peaks
-    val tagCounts = remember(items, itemTags) {
-        items.flatMap { item -> itemTags.filter { it.itemId == item.id }.map { it.tagId } }.groupingBy { it }.eachCount()
-    }
     StatsCard("Tags") {
-        if (tagCounts.isEmpty()) Text("No tags used yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (tagStats.counts.isEmpty()) Text("No tags used yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
         else {
-            val max = tagCounts.values.max()
-            val tagById = tags.associateBy { it.id }
-            tagCounts.entries.sortedByDescending { it.value }.take(10).forEach { (tid, c) ->
+            val max = tagStats.counts.values.max()
+            tagStats.counts.entries.sortedByDescending { it.value }.take(10).forEach { (tid, c) ->
                 val t = tagById[tid]
                 ProgressBarRow(t?.title ?: tid, (c * 100f / max).roundToInt(), "$c", t?.let { MoodColors.tagColor(it.color) } ?: MaterialTheme.colorScheme.primary)
             }
-            // Tag peaks: mood on entries with tag vs overall
-            val overallAvg = items.map { MoodRating.fromKey(it.rating).numeric }.average()
-            val peaks = tagCounts.entries.mapNotNull { (tid, c) ->
-                val withItems = items.filter { item -> itemTags.any { it.itemId == item.id && it.tagId == tid } }
-                if (withItems.isEmpty()) null else Triple(tid, withItems.map { MoodRating.fromKey(it.rating).numeric }.average() - overallAvg, c)
-            }.sortedByDescending { abs(it.second) }.take(5)
-            if (peaks.isNotEmpty()) {
+            if (tagStats.peaks.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
                 Text("Mood with tag vs your average:", style = MaterialTheme.typography.labelLarge)
-                peaks.forEach { (tid, delta, c) ->
-                    val name = tags.firstOrNull { it.id == tid }?.title ?: tid
-                    Text("$name: ${if (delta >= 0) "+" else ""}${"%.1f".format(delta)} (${c} entries)${if (c > 5) " ★" else ""}", style = MaterialTheme.typography.bodyMedium)
+                tagStats.peaks.forEach { (tid, delta, c) ->
+                    val name = tagById[tid]?.title ?: tid
+                    Text("$name: ${if (delta >= 0) "+" else ""}${"%.1f".format(delta)} ($c entries)${if (c > 5) " ★" else ""}", style = MaterialTheme.typography.bodyMedium)
                 }
             }
         }
-    }
-    // People distribution + peaks
-    val personCounts = remember(items, itemPeople) {
-        items.flatMap { item -> itemPeople.filter { it.itemId == item.id }.map { it.personId } }.groupingBy { it }.eachCount()
     }
     StatsCard("People") {
-        if (personCounts.isEmpty()) Text("No people added to entries yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (personStats.counts.isEmpty()) Text("No people added to entries yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
         else {
-            val max = personCounts.values.max()
-            val byId = people.associateBy { it.id }
-            personCounts.entries.sortedByDescending { it.value }.take(10).forEach { (pid, c) ->
-                ProgressBarRow(byId[pid]?.name ?: pid, (c * 100f / max).roundToInt(), "$c")
+            val max = personStats.counts.values.max()
+            personStats.counts.entries.sortedByDescending { it.value }.take(10).forEach { (pid, c) ->
+                ProgressBarRow(personById[pid]?.name ?: pid, (c * 100f / max).roundToInt(), "$c")
             }
-            val overallAvg = items.map { MoodRating.fromKey(it.rating).numeric }.average()
-            val peaks = personCounts.entries.mapNotNull { (pid, c) ->
-                val withItems = items.filter { item -> itemPeople.any { it.itemId == item.id && it.personId == pid } }
-                if (withItems.isEmpty()) null else Triple(pid, withItems.map { MoodRating.fromKey(it.rating).numeric }.average() - overallAvg, c)
-            }.filter { abs(it.second) >= 0.5 }.sortedByDescending { abs(it.second) }.take(5)
-            if (peaks.isNotEmpty()) {
+            if (personStats.peaks.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
                 Text("People who shift your mood most:", style = MaterialTheme.typography.labelLarge)
-                peaks.forEach { (pid, delta, c) ->
-                    Text("${byId[pid]?.name ?: pid}: ${if (delta >= 0) "+" else ""}${"%.1f".format(delta)} (${c} entries)", style = MaterialTheme.typography.bodyMedium)
+                personStats.peaks.forEach { (pid, delta, c) ->
+                    Text("${personById[pid]?.name ?: pid}: ${if (delta >= 0) "+" else ""}${"%.1f".format(delta)} ($c entries)", style = MaterialTheme.typography.bodyMedium)
                 }
             }
         }
     }
-    // Cross-module insight
-    val (longAvg, shortAvg) = remember(items, sleeps) { com.everydaytracker.app.mood.moodVsSleep(items, sleeps) }
     if (longAvg != null || shortAvg != null) {
         StatsCard("Sleep & mood") {
             if (longAvg != null) Text("After nights ≥ 7h you average ${"%.1f".format(longAvg)} / 6.", style = MaterialTheme.typography.bodyLarge)
@@ -278,24 +319,40 @@ private fun HighlightsContent(highlightsOnly: Boolean) {
 @Composable
 fun MoodMonthScreen(nav: NavController, ymStr: String) {
     val store = AppStore.get()
-    val items by store.moodItems.collectAsStateWithLifecycle(initialValue = emptyList())
-    val itemTags by store.moodItemTags.collectAsStateWithLifecycle(initialValue = emptyList())
-    val tags by store.tags.collectAsStateWithLifecycle(initialValue = emptyList())
+    val items by store.moodItems.collectAsStateWithLifecycle()
+    val tagIdsByItem by store.moodTagIdsByItem.collectAsStateWithLifecycle()
+    val tags by store.tags.collectAsStateWithLifecycle()
     var ym by remember { mutableStateOf(runCatching { YearMonth.parse(ymStr) }.getOrElse { YearMonth.now() }) }
-    val tagIdsByItem = remember(itemTags) { itemTags.groupBy({ it.itemId }) { it.tagId } }
-    val report = monthReport(ym, items, tagIdsByItem, tags)
-    val prev = monthReport(ym.minusMonths(1), items, tagIdsByItem, tags)
-    val hasPrev = prev.entries > 0
-    val hasNext = monthReport(ym.plusMonths(1), items, tagIdsByItem, tags).entries > 0
+
+    val reports = remember(ym, items, tagIdsByItem, tags) {
+        val cur = monthReport(ym, items, tagIdsByItem, tags)
+        val prev = monthReport(ym.minusMonths(1), items, tagIdsByItem, tags)
+        val nextPrefix = "${ym.plusMonths(1).year}-%02d-".format(ym.plusMonths(1).monthValue)
+        val hasNext = items.any { it.date.startsWith(nextPrefix) }
+        val byDate = items.groupBy { it.date }
+        val daysInMonth = ym.lengthOfMonth()
+        val points = (1..daysInMonth).map { d ->
+            val date = ym.atDay(d)
+            val list = byDate[date.toDateStr()]
+            val avg = if (list.isNullOrEmpty()) null else list.sumOf { MoodRating.fromKey(it.rating).numeric }.toDouble() / list.size
+            ChartPoint(fmtLocal(date, "MMM d"), avg)
+        }
+        Triple(Triple(cur, prev, hasNext), points, prev.entries > 0)
+    }
+    val (report, prev, hasNext) = reports.first
+    val points = reports.second
+    val hasPrev = reports.third
+    val prevMonthLabel = remember(ym) { fmtMonthYear(ym.minusMonths(1)) }
+
     fun delta(v: Double, p: Double): String = if (!hasPrev) "vs —" else {
         val d = v - p
         val arrow = when { d > 0.01 -> "▲"; d < -0.01 -> "▼"; else -> "•" }
-        "$arrow ${"%.1f".format(abs(d))} vs ${fmtMonthYear(ym.minusMonths(1))}"
+        "$arrow ${"%.1f".format(abs(d))} vs $prevMonthLabel"
     }
     fun deltaInt(v: Int, p: Int): String = if (!hasPrev) "vs —" else {
         val d = v - p
         val arrow = when { d > 0 -> "▲"; d < 0 -> "▼"; else -> "•" }
-        "$arrow $d vs ${fmtMonthYear(ym.minusMonths(1))}"
+        "$arrow $d vs $prevMonthLabel"
     }
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
         ScreenTopBar("Month report", onBack = { nav.popBackStack() })
@@ -320,12 +377,6 @@ fun MoodMonthScreen(nav: NavController, ymStr: String) {
         }
         Spacer(Modifier.height(14.dp))
         StatsCard("Mood chart") {
-            val daysInMonth = ym.lengthOfMonth()
-            val byDate = items.groupBy { it.date }
-            val points = (1..daysInMonth).map { d ->
-                val date = ym.atDay(d)
-                ChartPoint(fmtLocal(date, "MMM d"), byDate[date.toDateStr()]?.map { MoodRating.fromKey(it.rating).numeric }?.average())
-            }
             LineChart(points, yMin = 0.0, yMax = 6.0)
         }
         StatsCard("Mood counts") {
@@ -353,13 +404,46 @@ fun MoodMonthScreen(nav: NavController, ymStr: String) {
 @Composable
 fun MoodYearScreen(nav: NavController, year: Int) {
     val store = AppStore.get()
-    val items by store.moodItems.collectAsStateWithLifecycle(initialValue = emptyList())
-    val itemTags by store.moodItemTags.collectAsStateWithLifecycle(initialValue = emptyList())
-    val tags by store.tags.collectAsStateWithLifecycle(initialValue = emptyList())
+    val items by store.moodItems.collectAsStateWithLifecycle()
+    val tagIdsByItem by store.moodTagIdsByItem.collectAsStateWithLifecycle()
+    val tagById by store.tagById.collectAsStateWithLifecycle()
     var yr by remember { mutableIntStateOf(year) }
-    val settings by store.settings.collectAsStateWithLifecycle(initialValue = AppSettings())
-    val yearItems = items.filter { parseLocalDateOrNull(it.date)?.year == yr }
-    val tagIdsByItem = remember(itemTags) { itemTags.groupBy({ it.itemId }) { it.tagId } }
+    val settings by store.settings.collectAsStateWithLifecycle(initialValue = store.currentSettings)
+
+    val yearData = remember(items, yr, tagIdsByItem) {
+        val prefix = "$yr-"
+        val yearItems = items.filter { it.date.startsWith(prefix) }
+        val days = groupByDay(yearItems, emptyMap())
+        val dayByDate = days.associateBy { it.date.toDateStr() }
+        val byMonth = days.groupBy { it.date.monthValue }
+            .mapValues { (_, v) -> v.mapNotNull { it.ratingAvg }.average() }
+            .filter { !it.value.isNaN() }
+        val ratingCounts = IntArray(7)
+        val tagCounts = HashMap<String, Int>()
+        for (item in yearItems) {
+            ratingCounts[MoodRating.fromKey(item.rating).numeric]++
+            tagIdsByItem[item.id]?.forEach { tid -> tagCounts[tid] = (tagCounts[tid] ?: 0) + 1 }
+        }
+        val emotionCounts = emotionCounts(yearItems)
+        val monthlyPoints = (1..12).map { m -> ChartPoint(fmtLocal(LocalDate.of(yr, m, 1), "MMM"), byMonth[m]) }
+        Triple(
+            Triple(yearItems, dayByDate, byMonth),
+            Triple(ratingCounts, tagCounts.entries.sortedByDescending { it.value }.take(8), emotionCounts.entries.sortedByDescending { it.value }.take(8)),
+            monthlyPoints
+        )
+    }
+    val (yearItems, dayByDate, byMonth) = yearData.first
+    val (ratingCounts, topTags, topEmotions) = yearData.second
+    val monthlyPoints = yearData.third
+    val bestMonth = remember(byMonth) { byMonth.maxByOrNull { it.value } }
+    val worstMonth = remember(byMonth) { if (byMonth.size > 1) byMonth.minByOrNull { it.value } else null }
+    val startMonday = remember(yr) {
+        val jan1 = LocalDate.of(yr, 1, 1)
+        jan1.minusDays(((jan1.dayOfWeek.value + 6) % 7).toLong())
+    }
+    var selected by remember(yr) { mutableStateOf<LocalDate?>(null) }
+    val emptyCellColor = MaterialTheme.colorScheme.surfaceContainerHighest
+    val density = LocalDensity.current
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
         ScreenTopBar("Year report", onBack = { nav.popBackStack() })
@@ -368,11 +452,6 @@ fun MoodYearScreen(nav: NavController, year: Int) {
             Text("$yr in pixels", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
             IconButton(onClick = { yr++ }) { Icon(Icons.Filled.ChevronRight, "Next year") }
         }
-        // Best / worst month
-        val days = remember(yearItems) { groupByDay(yearItems, emptyMap()) }
-        val byMonth = days.groupBy { it.date.monthValue }.mapValues { (_, v) -> v.mapNotNull { it.ratingAvg }.average() }.filter { !it.value.isNaN() }
-        val bestMonth = byMonth.maxByOrNull { it.value }
-        val worstMonth = if (byMonth.size > 1) byMonth.minByOrNull { it.value } else null
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
             StatCard("Best month", bestMonth?.let { "${fmtLocal(LocalDate.of(yr, it.key, 1), "MMMM")} (${"%.1f".format(it.value)})" } ?: "—", "highest average mood", Modifier.weight(1f))
             StatCard("Hardest month", worstMonth?.let { "${fmtLocal(LocalDate.of(yr, it.key, 1), "MMMM")} (${"%.1f".format(it.value)})" } ?: "—", "lowest average mood", Modifier.weight(1f))
@@ -380,30 +459,43 @@ fun MoodYearScreen(nav: NavController, year: Int) {
         Spacer(Modifier.height(14.dp))
         StatsCard("Mood counts") {
             MoodRating.entries.forEach { r ->
-                val c = yearItems.count { MoodRating.fromKey(it.rating) == r }
+                val c = ratingCounts[r.numeric]
                 if (c > 0) ProgressBarRow(r.label, if (yearItems.isNotEmpty()) (c * 100f / yearItems.size).roundToInt() else 0, "$c")
             }
             if (yearItems.isEmpty()) Text("No entries in $yr.", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
+        // Single Canvas replaces 54 * 7 = 378 nested Box composables.
         StatsCard("Year in pixels") {
-            val dayByDate = days.associateBy { it.date.toDateStr() }
-            val jan1 = LocalDate.of(yr, 1, 1)
-            val startMonday = jan1.minusDays(((jan1.dayOfWeek.value + 6) % 7).toLong())
-            var selected by remember(yr) { mutableStateOf<LocalDate?>(null) }
-            Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
-                for (week in 0 until 54) {
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.padding(end = 3.dp)) {
+            val cellDp = 13.dp
+            val gapDp = 3.dp
+            val stepPx = with(density) { (cellDp + gapDp).toPx() }
+            val gridW = cellDp * 54 + gapDp * 53
+            val gridH = cellDp * 7 + gapDp * 6
+            val scale = settings.moodScale
+            Box(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                Canvas(
+                    modifier = Modifier.width(gridW).height(gridH)
+                        .pointerInput(startMonday, yr) {
+                            detectTapGestures { offset ->
+                                val week = (offset.x / stepPx).toInt().coerceIn(0, 53)
+                                val dow = (offset.y / stepPx).toInt().coerceIn(0, 6)
+                                val d = startMonday.plusDays((week * 7 + dow).toLong())
+                                if (d.year == yr) selected = d
+                            }
+                        }
+                ) {
+                    val sz = cellDp.toPx()
+                    val step = (cellDp + gapDp).toPx()
+                    val cr = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+                    for (week in 0 until 54) {
+                        val x = week * step
                         for (dow in 0 until 7) {
                             val date = startMonday.plusDays((week * 7 + dow).toLong())
                             val inYear = date.year == yr
-                            val day = dayByDate[date.toDateStr()]
-                            val color = day?.ratingAvg?.let { MoodColors.colorFor(settings.moodScale, MoodRating.fromNumeric(it.roundToInt())) }
-                            Box(
-                                modifier = Modifier.size(13.dp).clip(RoundedCornerShape(3.dp))
-                                    .background(color ?: MaterialTheme.colorScheme.surfaceContainerHighest)
-                                    .alpha(if (!inYear) 0.25f else 1f)
-                                    .clickable(enabled = inYear) { selected = date }
-                            )
+                            val day = if (inYear) dayByDate[date.toDateStr()] else null
+                            val base = day?.ratingAvg?.let { MoodColors.colorFor(scale, MoodRating.fromNumeric(it.roundToInt())) } ?: emptyCellColor
+                            val color = if (inYear) base else base.copy(alpha = 0.25f)
+                            drawRoundRect(color = color, topLeft = Offset(x, dow * step), size = Size(sz, sz), cornerRadius = cr)
                         }
                     }
                 }
@@ -417,22 +509,15 @@ fun MoodYearScreen(nav: NavController, year: Int) {
             Text("One pixel per day, colored by that day's average mood. Tap a day to open it.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
         }
         StatsCard("Monthly mood") {
-            val points = (1..12).map { m ->
-                val avg = byMonth[m]
-                ChartPoint(fmtLocal(LocalDate.of(yr, m, 1), "MMM"), avg)
-            }
-            LineChart(points, yMin = 0.0, yMax = 6.0)
+            LineChart(monthlyPoints, yMin = 0.0, yMax = 6.0)
         }
-        val tagCounts = yearItems.flatMap { tagIdsByItem[it.id].orEmpty() }.groupingBy { it }.eachCount()
-        val tagById = tags.associateBy { it.id }
         StatsCard("Most used tags") {
-            if (tagCounts.isEmpty()) Text("—", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            else tagCounts.entries.sortedByDescending { it.value }.take(8).forEach { (tid, c) -> Text("${tagById[tid]?.title ?: tid} — $c", style = MaterialTheme.typography.bodyLarge) }
+            if (topTags.isEmpty()) Text("—", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            else topTags.forEach { (tid, c) -> Text("${tagById[tid]?.title ?: tid} — $c", style = MaterialTheme.typography.bodyLarge) }
         }
         StatsCard("Most used emotions") {
-            val counts = emotionCounts(yearItems)
-            if (counts.isEmpty()) Text("—", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            else counts.entries.sortedByDescending { it.value }.take(8).forEach { (k, c) -> Text("${EMOTION_BY_KEY[k]?.label ?: k} — $c", style = MaterialTheme.typography.bodyLarge) }
+            if (topEmotions.isEmpty()) Text("—", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            else topEmotions.forEach { (k, c) -> Text("${EMOTION_BY_KEY[k]?.label ?: k} — $c", style = MaterialTheme.typography.bodyLarge) }
         }
         Spacer(Modifier.height(14.dp))
     }
@@ -441,19 +526,28 @@ fun MoodYearScreen(nav: NavController, year: Int) {
 @Composable
 fun MoodRecapsScreen(nav: NavController) {
     val store = AppStore.get()
-    val items by store.moodItems.collectAsStateWithLifecycle(initialValue = emptyList())
-    val itemTags by store.moodItemTags.collectAsStateWithLifecycle(initialValue = emptyList())
-    val itemPeople by store.moodItemPeople.collectAsStateWithLifecycle(initialValue = emptyList())
-    val tags by store.tags.collectAsStateWithLifecycle(initialValue = emptyList())
-    val people by store.people.collectAsStateWithLifecycle(initialValue = emptyList())
+    val items by store.moodItems.collectAsStateWithLifecycle()
+    val tagIdsByItem by store.moodTagIdsByItem.collectAsStateWithLifecycle()
+    val personIdsByItem by store.moodPersonIdsByItem.collectAsStateWithLifecycle()
+    val tags by store.tags.collectAsStateWithLifecycle()
+    val people by store.people.collectAsStateWithLifecycle()
     var yr by remember { mutableIntStateOf(LocalDate.now().year) }
-    val tagIdsByItem = remember(itemTags) { itemTags.groupBy({ it.itemId }) { it.tagId } }
-    val personIdsByItem = remember(itemPeople) { itemPeople.groupBy({ it.itemId }) { it.personId } }
-    val yearItems = items.filter { parseLocalDateOrNull(it.date)?.year == yr }
-    val days = remember(yearItems) { groupByDay(yearItems, emptyMap()) }
-    val byMonth = days.groupBy { it.date.monthValue }.mapValues { (_, v) -> v.mapNotNull { it.ratingAvg }.average() }.filter { !it.value.isNaN() }
-    val bestMonth = byMonth.maxByOrNull { it.value }
-    val worstMonth = if (byMonth.size > 1) byMonth.minByOrNull { it.value } else byMonth.minByOrNull { it.value }
+
+    val recapData = remember(items, yr) {
+        val prefix = "$yr-"
+        val yearItems = items.filter { it.date.startsWith(prefix) }
+        val days = groupByDay(yearItems, emptyMap())
+        val byMonth = days.groupBy { it.date.monthValue }
+            .mapValues { (_, v) -> v.mapNotNull { it.ratingAvg }.average() }
+            .filter { !it.value.isNaN() }
+        val best = byMonth.maxByOrNull { it.value }
+        val worst = byMonth.minByOrNull { it.value }
+        Pair(Pair(yearItems.size, days.size), Pair(best, worst))
+    }
+    val (entryCount, dayCount) = recapData.first
+    val (bestMonth, worstMonth) = recapData.second
+    val tagRows = remember(items, yr, tags, tagIdsByItem) { moodPatternDeltas(items, tagIdsByItem, tags, yr) }
+    val personRows = remember(items, yr, people, personIdsByItem) { personPatternDeltas(items, personIdsByItem, people, yr) }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
         ScreenTopBar("Recaps", onBack = { nav.popBackStack() })
@@ -463,8 +557,8 @@ fun MoodRecapsScreen(nav: NavController) {
             IconButton(onClick = { yr++ }) { Icon(Icons.Filled.ChevronRight, "Next year") }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-            StatCard("Days logged", "${days.size}", "check-in days in $yr", Modifier.weight(1f))
-            StatCard("Entries", "${yearItems.size}", "total check-ins", Modifier.weight(1f))
+            StatCard("Days logged", "$dayCount", "check-in days in $yr", Modifier.weight(1f))
+            StatCard("Entries", "$entryCount", "total check-ins", Modifier.weight(1f))
         }
         Spacer(Modifier.height(14.dp))
         StatsCard("Best & hardest month") {
@@ -472,13 +566,12 @@ fun MoodRecapsScreen(nav: NavController) {
             Text("Hardest: ${worstMonth?.let { fmtLocal(LocalDate.of(yr, it.key, 1), "MMMM") } ?: "—"}", style = MaterialTheme.typography.bodyLarge)
         }
         StatsCard("What moves your mood") {
-            val rows = remember(yearItems, yr, tags, itemTags) { moodPatternDeltas(items, tagIdsByItem, tags, yr) }
-            if (days.size < 40) {
-                Text("Needs at least 40 check-in days in $yr to spot patterns (you have ${days.size}). Keep logging!", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            } else if (rows.isEmpty()) {
+            if (dayCount < 40) {
+                Text("Needs at least 40 check-in days in $yr to spot patterns (you have $dayCount). Keep logging!", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else if (tagRows.isEmpty()) {
                 Text("No strong tag patterns yet this year.", color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else {
-                rows.forEach { r ->
+                tagRows.forEach { r ->
                     Row(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(r.name, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
                         Text(
@@ -491,11 +584,10 @@ fun MoodRecapsScreen(nav: NavController) {
             }
         }
         StatsCard("People & mood") {
-            val rows = remember(yearItems, yr, people, itemPeople) { personPatternDeltas(items, personIdsByItem, people, yr) }
-            if (rows.isEmpty()) {
+            if (personRows.isEmpty()) {
                 Text("Not enough shared days yet (needs people in 5+ entries).", color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else {
-                rows.forEach { r ->
+                personRows.forEach { r ->
                     Row(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(r.name, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
                         Text(

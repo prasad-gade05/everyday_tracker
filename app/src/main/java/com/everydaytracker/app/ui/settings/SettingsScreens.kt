@@ -105,14 +105,16 @@ private fun SwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Un
 @Composable
 fun SettingsScreen(nav: NavController) {
     val store = AppStore.get()
-    val settings by store.settings.collectAsStateWithLifecycle(initialValue = AppSettings())
-    val habits by store.habits.collectAsStateWithLifecycle(initialValue = emptyList())
-    val completions by store.completions.collectAsStateWithLifecycle(initialValue = emptyList())
-    val goals by store.goals.collectAsStateWithLifecycle(initialValue = emptyList())
-    val moodItems by store.moodItems.collectAsStateWithLifecycle(initialValue = emptyList())
-    val sleeps by store.sleeps.collectAsStateWithLifecycle(initialValue = emptyList())
+    val settings by store.settings.collectAsStateWithLifecycle(initialValue = store.currentSettings)
+    val habits by store.habits.collectAsStateWithLifecycle()
+    val completions by store.completions.collectAsStateWithLifecycle()
+    val goals by store.goals.collectAsStateWithLifecycle()
+    val moodItems by store.moodItems.collectAsStateWithLifecycle()
+    val sleeps by store.sleeps.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val activeHabitCount = remember(habits) { habits.count { !it.isDeleted } }
+    val deletedCount = remember(habits) { habits.count { it.isDeleted } }
 
     var pendingImport by remember { mutableStateOf<BackupData?>(null) }
     var importError by remember { mutableStateOf<String?>(null) }
@@ -270,7 +272,6 @@ fun SettingsScreen(nav: NavController) {
             }
         }
 
-        val deletedCount = habits.count { it.isDeleted }
         SettingsSection("Deleted habits") {
             if (deletedCount == 0) {
                 Text("Nothing deleted. Habits you remove from Overview land here.", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -284,7 +285,7 @@ fun SettingsScreen(nav: NavController) {
 
         SettingsSection("Your data") {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                StatCard("Habits", "${habits.count { !it.isDeleted }}", "${deletedCount} deleted", Modifier.weight(1f))
+                StatCard("Habits", "$activeHabitCount", "$deletedCount deleted", Modifier.weight(1f))
                 StatCard("Completions", "${completions.size}", "all time", Modifier.weight(1f))
             }
             Spacer(Modifier.height(10.dp))
@@ -398,11 +399,11 @@ fun SettingsScreen(nav: NavController) {
 @Composable
 fun TrashScreen(nav: NavController) {
     val store = AppStore.get()
-    val habits by store.habits.collectAsStateWithLifecycle(initialValue = emptyList())
+    val habits by store.habits.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var pendingPermanent by remember { mutableStateOf<com.everydaytracker.app.data.HabitEntity?>(null) }
-    val deleted = habits.filter { it.isDeleted }.sortedByDescending { it.deletedAtMs ?: 0 }
+    val deleted = remember(habits) { habits.filter { it.isDeleted }.sortedByDescending { it.deletedAtMs ?: 0 } }
 
     Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
         ScreenTopBar("Deleted habits", onBack = { nav.popBackStack() })
@@ -465,7 +466,7 @@ private val com.everydaytracker.app.data.HabitEntity.packages: com.everydaytrack
 @Composable
 fun SleepPrefsScreen(nav: NavController) {
     val store = AppStore.get()
-    val settings by store.settings.collectAsStateWithLifecycle(initialValue = AppSettings())
+    val settings by store.settings.collectAsStateWithLifecycle(initialValue = store.currentSettings)
     val scope = rememberCoroutineScope()
     fun update(transform: (AppSettings) -> AppSettings) {
         scope.launch(Dispatchers.IO) { store.settingsRepo.update(transform) }
