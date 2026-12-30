@@ -1,0 +1,5 @@
+<resources>
+    <style name="Theme.EverydayTracker" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0F1419</item>
+    </style>
+</resources>
